@@ -124,8 +124,22 @@ func main() {
 	authorized.GET("/transactions", page.HandlerGetTransactionsByAccount(db))
 	authorized.GET("/alltransactions", page.HandlerGetTransactionsAdmin(db))
 
+	// sales reports and customers
+	authorized.GET("/reports/sales", page.HandlerSalesReport(db))
+	authorized.GET("/customers", fortnite.HandlerListCustomers(db))
+	authorized.GET("/customers/:id", fortnite.HandlerCustomerProfile(db))
+	authorized.PUT("/customers/:id/note", fortnite.HandlerSaveCustomerNote(db))
+
+	// gifts sent by the server as soon as an account can
+	authorized.POST("/scheduled", fortnite.HandlerScheduleGifts(db))
+	authorized.GET("/scheduled", fortnite.HandlerListScheduled(db))
+	authorized.GET("/scheduled/summary", fortnite.HandlerScheduledSummary(db))
+	authorized.POST("/scheduled/cancel", fortnite.HandlerCancelScheduled(db))
+	authorized.POST("/scheduled/retry", fortnite.HandlerRetryScheduled(db))
+
 	fortnite.GoSafe("friend-requests", func() { fortnite.StartFriendRequestHandler(db, cfg.AcceptFriendsInSeconds) })
 	fortnite.GoSafe("gift-slots", func() { fortnite.UpdateRemainingGiftsInAccounts(db) })
+	fortnite.GoSafe("scheduled-gifts", func() { fortnite.StartScheduledGifts(db) })
 	fortnite.GoSafe("pavos-sync", func() {
 		fortnite.StartPavosSync(db, time.Duration(cfg.PavosSyncMinutes)*time.Minute)
 	})

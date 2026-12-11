@@ -224,7 +224,7 @@ func UpdateGameAccount(db *sql.DB, account types.GameAccount) error {
 
 // ========== TRANSACTION METHODS ==========
 func AddTransaction(db *sql.DB, tx types.Transaction) error {
-	_, err := db.Exec(`INSERT INTO transactions (id, game_account_id, sender_name, receiver_id, receiver_username, object_store_id, object_store_name, regular_price, final_price, gift_image, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())`, tx.ID, tx.GameAccountID, tx.SenderName, tx.ReceiverID, tx.ReceiverName, tx.ObjectStoreID, tx.ObjectStoreName, tx.RegularPrice, tx.FinalPrice, tx.GiftImage)
+	_, err := db.Exec(`INSERT INTO transactions (id, game_account_id, sender_name, receiver_id, receiver_username, object_store_id, object_store_name, regular_price, final_price, gift_image, created_at, sent_by_user_id, sent_by_name, price_cents) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13)`, tx.ID, tx.GameAccountID, tx.SenderName, tx.ReceiverID, tx.ReceiverName, tx.ObjectStoreID, tx.ObjectStoreName, tx.RegularPrice, tx.FinalPrice, tx.GiftImage, tx.SentByUserID, tx.SentByName, tx.PriceCents)
 	if err != nil {
 		fmt.Printf("Error adding transaction: %v\n", err)
 	}
@@ -245,6 +245,7 @@ func GetAllSlotExpiryTimes(db *sql.DB, accountID uuid.UUID) ([]time.Time, error)
 		FROM transactions
 		WHERE game_account_id = $1
 		AND created_at >= NOW() - INTERVAL '24 hours'
+		AND NOT slot_freed
 		ORDER BY created_at ASC
 	`, accountID)
 	if err != nil {
@@ -300,21 +301,53 @@ func GetTransactionsByAccountIDs(db *sql.DB, accountIDs []uuid.UUID) ([]types.Tr
 	if len(accountIDs) == 0 {
 		return []types.Transaction{}, nil
 	}
-	rows, err := db.Query(`SELECT id, game_account_id, sender_name, receiver_id, receiver_username, object_store_id, object_store_name, regular_price, final_price, gift_image, created_at FROM transactions WHERE game_account_id = ANY($1) ORDER BY created_at ASC`, pq.Array(accountIDs))
+	rows, err := db.Query(`SELECT `+transactionColumns+` FROM transactions WHERE game_account_id = ANY($1) ORDER BY created_at ASC`, pq.Array(accountIDs))
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	return scanTransactions(rows)
+}
 
+// GetAllTransactions returns every transaction (admin history), oldest first.
+func GetAllTransactions(db *sql.DB) ([]types.Transaction, error) {
+	rows, err := db.Query(`SELECT ` + transactionColumns + ` FROM transactions ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	return scanTransactions(rows)
+}
+
+// transactionColumns are the columns scanTransactions reads, in its order.
+const transactionColumns = `id, game_account_id, sender_name, receiver_id, receiver_username, object_store_id, object_store_name, regular_price, final_price, gift_image, created_at, sent_by_user_id, sent_by_name, price_cents, slot_freed`
+
+func scanTransactions(rows *sql.Rows) ([]types.Transaction, error) {
+	defer rows.Close()
 	transactions := []types.Transaction{}
 	for rows.Next() {
 		var tx types.Transaction
-		if err := rows.Scan(&tx.ID, &tx.GameAccountID, &tx.SenderName, &tx.ReceiverID, &tx.ReceiverName, &tx.ObjectStoreID, &tx.ObjectStoreName, &tx.RegularPrice, &tx.FinalPrice, &tx.GiftImage, &tx.CreatedAt); err != nil {
+		var sentBy uuid.NullUUID
+		var cents sql.NullInt64
+		if err := rows.Scan(&tx.ID, &tx.GameAccountID, &tx.SenderName, &tx.ReceiverID, &tx.ReceiverName, &tx.ObjectStoreID, &tx.ObjectStoreName, &tx.RegularPrice, &tx.FinalPrice, &tx.GiftImage, &tx.CreatedAt, &sentBy, &tx.SentByName, &cents, &tx.SlotFreed); err != nil {
 			return nil, err
+		}
+		if sentBy.Valid {
+			id := sentBy.UUID
+			tx.SentByUserID = &id
+		}
+		if cents.Valid {
+			c := int(cents.Int64)
+			tx.PriceCents = &c
 		}
 		transactions = append(transactions, tx)
 	}
 	return transactions, rows.Err()
+}
+
+// GetUsernameByID returns the user's current username.
+func GetUsernameByID(db *sql.DB, id uuid.UUID) (string, error) {
+	var name string
+	err := db.QueryRow(`SELECT username FROM users WHERE id = $1`, id).Scan(&name)
+	return name, err
 }
 
 // CalculateRemainingGifts properly calculates remaining gifts based on 24-hour cooldown
@@ -327,6 +360,7 @@ func CalculateRemainingGifts(db *sql.DB, accountID uuid.UUID) (int, error) {
 		FROM transactions 
 		WHERE game_account_id = $1 
 		AND created_at >= NOW() - INTERVAL '24 hours'
+		AND NOT slot_freed
 	`, accountID).Scan(&usedGifts)
 
 	if err != nil {
@@ -430,6 +464,7 @@ func BatchCalculateRemainingGifts(db *sql.DB, accountIDs []uuid.UUID) (map[uuid.
 		FROM transactions 
 		WHERE game_account_id = ANY($1)
 		AND created_at >= NOW() - INTERVAL '24 hours'
+		AND NOT slot_freed
 		GROUP BY game_account_id
 	`, pq.Array(accountIDs))
 
@@ -479,6 +514,7 @@ func BatchGetGiftSlotStatus(db *sql.DB, accountIDs []uuid.UUID) (map[uuid.UUID]m
 		FROM transactions
 		WHERE game_account_id = ANY($1)
 		AND created_at >= NOW() - INTERVAL '24 hours'
+		AND NOT slot_freed
 		ORDER BY game_account_id, created_at ASC
 	`, pq.Array(accountIDs))
 

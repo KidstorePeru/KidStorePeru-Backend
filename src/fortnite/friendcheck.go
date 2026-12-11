@@ -338,74 +338,7 @@ func HandlerFriendCheck(db *sql.DB) gin.HandlerFunc {
 		statuses := friendStatuses(db, accounts, health, targetHex, req.Live, now)
 		// ...and while checking with Epic.
 		health, _ = database.GetAccountsHealth(db, ids)
-		remaining, _ := database.BatchCalculateRemainingGifts(db, ids)
-		slots, _ := database.BatchGetGiftSlotStatus(db, ids)
-		friendStates, _ := database.GetFriendsStates(db, ids)
-		synced, _ := database.GetPavosSyncedAt(db, ids)
-		pavos, _ := database.GetPavosOf(db, ids)
-
-		type row struct {
-			rank       int
-			giftableAt time.Time
-			remaining  int
-			body       gin.H
-		}
-		rows := make([]row, 0, len(accounts))
-		for _, a := range accounts {
-			st := statuses[a.ID]
-			hexID, _ := utils.ConvertUUIDToString(a.ID)
-			rem, ok := remaining[a.ID]
-			if !ok {
-				rem = a.RemainingGifts
-			}
-			p, ok := pavos[a.ID]
-			if !ok {
-				p = a.PaVos
-			}
-			body := gin.H{
-				"id":             hexID,
-				"displayName":    a.DisplayName,
-				"status":         st.Status,
-				"since":          st.Since,
-				"giftableAt":     st.GiftableAt,
-				"checkedAt":      st.CheckedAt,
-				"live":           st.Live,
-				"problem":        st.Problem,
-				"remainingGifts": rem,
-				"nextSlotAt":     slots[a.ID]["next_slot_available"],
-				"pavos":          p,
-				"needsRelink":    health[a.ID].NeedsRelink,
-				"friendsMax":     maxFriends(),
-				"friendsFull":    friendStates[a.ID].Full,
-			}
-			if fs := friendStates[a.ID]; fs.Count != nil {
-				body["friendsCount"] = *fs.Count
-			}
-			if t, ok := synced[a.ID]; ok {
-				body["pavosSyncedAt"] = t
-			}
-			r := row{rank: statusRank[st.Status], remaining: rem, body: body}
-			if health[a.ID].NeedsRelink {
-				r.rank += len(statusRank) // cannot do anything until linked again: last
-			}
-			if st.GiftableAt != nil {
-				r.giftableAt = *st.GiftableAt
-			}
-			rows = append(rows, r)
-		}
-		sort.SliceStable(rows, func(i, j int) bool {
-			if rows[i].rank != rows[j].rank {
-				return rows[i].rank < rows[j].rank
-			}
-			if !rows[i].giftableAt.Equal(rows[j].giftableAt) {
-				return rows[i].giftableAt.Before(rows[j].giftableAt)
-			}
-			return rows[i].remaining > rows[j].remaining
-		})
-		list := make([]gin.H, len(rows))
-		for i, r := range rows {
-			list[i] = r.body
-		}
+		list := friendRows(db, accounts, statuses, health)
 
 		c.JSON(http.StatusOK, gin.H{
 			"success":   true,
@@ -416,14 +349,104 @@ func HandlerFriendCheck(db *sql.DB) gin.HandlerFunc {
 	}
 }
 
-// autoGiftCandidates lists, best first, the given accounts that can gift
-// receiverHex an item of the given price right now: friends for 48 h, a free
-// gift slot, enough pavos and still connected. prefer goes first when it
-// qualifies (keeps an order of several items on one sender). When there is
-// none, why explains it in words for the operator.
-func autoGiftCandidates(db *sql.DB, accounts []types.GameAccount, receiverHex string, price int, prefer uuid.UUID) (candidates []types.GameAccount, why string) {
+// friendRows is, for each account, its friendship with the customer together
+// with its gift slots and pavos, the ones that can gift first.
+func friendRows(db *sql.DB, accounts []types.GameAccount, statuses map[uuid.UUID]friendStatus, health map[uuid.UUID]database.AccountHealth) []gin.H {
+	ids := make([]uuid.UUID, len(accounts))
+	for i, a := range accounts {
+		ids[i] = a.ID
+	}
+	remaining, _ := database.BatchCalculateRemainingGifts(db, ids)
+	slots, _ := database.BatchGetGiftSlotStatus(db, ids)
+	friendStates, _ := database.GetFriendsStates(db, ids)
+	synced, _ := database.GetPavosSyncedAt(db, ids)
+	pavos, _ := database.GetPavosOf(db, ids)
+
+	type row struct {
+		rank       int
+		giftableAt time.Time
+		remaining  int
+		body       gin.H
+	}
+	rows := make([]row, 0, len(accounts))
+	for _, a := range accounts {
+		st := statuses[a.ID]
+		hexID, _ := utils.ConvertUUIDToString(a.ID)
+		rem, ok := remaining[a.ID]
+		if !ok {
+			rem = a.RemainingGifts
+		}
+		p, ok := pavos[a.ID]
+		if !ok {
+			p = a.PaVos
+		}
+		body := gin.H{
+			"id":             hexID,
+			"displayName":    a.DisplayName,
+			"status":         st.Status,
+			"since":          st.Since,
+			"giftableAt":     st.GiftableAt,
+			"checkedAt":      st.CheckedAt,
+			"live":           st.Live,
+			"problem":        st.Problem,
+			"remainingGifts": rem,
+			"nextSlotAt":     slots[a.ID]["next_slot_available"],
+			"pavos":          p,
+			"needsRelink":    health[a.ID].NeedsRelink,
+			"friendsMax":     maxFriends(),
+			"friendsFull":    friendStates[a.ID].Full,
+		}
+		if fs := friendStates[a.ID]; fs.Count != nil {
+			body["friendsCount"] = *fs.Count
+		}
+		if t, ok := synced[a.ID]; ok {
+			body["pavosSyncedAt"] = t
+		}
+		r := row{rank: statusRank[st.Status], remaining: rem, body: body}
+		if health[a.ID].NeedsRelink {
+			r.rank += len(statusRank) // cannot do anything until linked again: last
+		}
+		if st.GiftableAt != nil {
+			r.giftableAt = *st.GiftableAt
+		}
+		rows = append(rows, r)
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].rank != rows[j].rank {
+			return rows[i].rank < rows[j].rank
+		}
+		if !rows[i].giftableAt.Equal(rows[j].giftableAt) {
+			return rows[i].giftableAt.Before(rows[j].giftableAt)
+		}
+		return rows[i].remaining > rows[j].remaining
+	})
+	list := make([]gin.H, len(rows))
+	for i, r := range rows {
+		list[i] = r.body
+	}
+	return list
+}
+
+// autoGiftPlan says which accounts can gift a customer an item right now and,
+// when none can, why and when it is worth looking again.
+type autoGiftPlan struct {
+	// candidates: friends for 48 h, a free gift slot, enough pavos and still
+	// connected; best first.
+	candidates []types.GameAccount
+	// why explains, in words for the operator, why there is no candidate.
+	why string
+	// retryAt is the first moment one of the accounts may be able to gift it
+	// (the 48 h of a friendship are over, a gift slot frees up); zero when
+	// nothing is known to change by itself (no friend account, no pavos...).
+	retryAt time.Time
+}
+
+// planAutoGift looks for the accounts that can gift receiverHex an item of the
+// given price right now (see autoGiftPlan). prefer goes first when it
+// qualifies (keeps an order of several items on one sender).
+func planAutoGift(db *sql.DB, accounts []types.GameAccount, receiverHex string, price int, prefer uuid.UUID) autoGiftPlan {
 	if len(accounts) == 0 {
-		return nil, "No tienes cuentas de Fortnite vinculadas."
+		return autoGiftPlan{why: "No tienes cuentas de Fortnite vinculadas."}
 	}
 	ids := make([]uuid.UUID, len(accounts))
 	for i, a := range accounts {
@@ -435,6 +458,14 @@ func autoGiftCandidates(db *sql.DB, accounts []types.GameAccount, receiverHex st
 	health, _ = database.GetAccountsHealth(db, ids)
 	remaining, _ := database.BatchCalculateRemainingGifts(db, ids)
 	pavos, _ := database.GetPavosOf(db, ids)
+	slots, _ := database.BatchGetGiftSlotStatus(db, ids)
+
+	var plan autoGiftPlan
+	soonest := func(t time.Time) {
+		if t.After(now) && (plan.retryAt.IsZero() || t.Before(plan.retryAt)) {
+			plan.retryAt = t
+		}
+	}
 
 	type cand struct {
 		acc       types.GameAccount
@@ -462,6 +493,9 @@ func autoGiftCandidates(db *sql.DB, accounts []types.GameAccount, receiverHex st
 			}
 		case st.Status == FriendStatusGiftable && rem <= 0:
 			noSlots++
+			if next, ok := slots[a.ID]["next_slot_available"].(time.Time); ok && p >= price {
+				soonest(next)
+			}
 		case st.Status == FriendStatusGiftable && p < price:
 			noPavos++
 		case st.Status == FriendStatusGiftable:
@@ -470,6 +504,9 @@ func autoGiftCandidates(db *sql.DB, accounts []types.GameAccount, receiverHex st
 			waiting++
 			if st.GiftableAt != nil && (firstWait == nil || st.GiftableAt.Before(*firstWait)) {
 				firstWait = st.GiftableAt
+			}
+			if st.GiftableAt != nil && p >= price {
+				soonest(*st.GiftableAt)
 			}
 		case st.Status == FriendStatusPending:
 			pending++
@@ -490,10 +527,11 @@ func autoGiftCandidates(db *sql.DB, accounts []types.GameAccount, receiverHex st
 		return good[i].acc.DisplayName < good[j].acc.DisplayName
 	})
 	for _, g := range good {
-		candidates = append(candidates, g.acc)
+		plan.candidates = append(plan.candidates, g.acc)
 	}
-	if len(candidates) > 0 {
-		return candidates, ""
+	if len(plan.candidates) > 0 {
+		plan.retryAt = time.Time{}
+		return plan
 	}
 
 	var parts []string
@@ -520,9 +558,11 @@ func autoGiftCandidates(db *sql.DB, accounts []types.GameAccount, receiverHex st
 		parts = append(parts, fmt.Sprintf("%s que no se pudieron comprobar con Epic", plural(unknown, "cuenta", "cuentas")))
 	}
 	if len(parts) == 0 {
-		return nil, "El cliente no tiene agregada ninguna de tus cuentas."
+		plan.why = "El cliente no tiene agregada ninguna de tus cuentas."
+	} else {
+		plan.why = "Hay " + strings.Join(parts, "; ") + "."
 	}
-	return nil, "Hay " + strings.Join(parts, "; ") + "."
+	return plan
 }
 
 func plural(n int, one, many string) string {

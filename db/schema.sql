@@ -50,12 +50,59 @@ CREATE TABLE IF NOT EXISTS transactions (
     regular_price     NUMERIC NOT NULL,
     final_price       NUMERIC NOT NULL,
     gift_image        TEXT NOT NULL,
-    created_at        TIMESTAMPTZ DEFAULT now()
+    created_at        TIMESTAMPTZ DEFAULT now(),
+    sent_by_user_id   UUID REFERENCES users(id) ON DELETE SET NULL, -- web user who sent it
+    sent_by_name      TEXT,                   -- ...and their name at the time
+    price_cents       INTEGER,                -- customer's price in céntimos (NULL: older sale)
+    slot_freed        BOOLEAN NOT NULL DEFAULT false -- its gift slot was given back (still a sale)
 );
 
 -- Speeds up the 24h cooldown / remaining-slots queries.
 CREATE INDEX IF NOT EXISTS idx_transactions_account_created
     ON transactions (game_account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_created ON transactions (created_at);
+CREATE INDEX IF NOT EXISTS idx_transactions_receiver_key ON transactions (lower(replace(receiver_id, '-', '')));
+
+-- Orders the server sends by itself as soon as an account can gift the customer.
+CREATE TABLE IF NOT EXISTS scheduled_gifts (
+    id                UUID PRIMARY KEY,
+    order_id          UUID NOT NULL,          -- items scheduled together
+    position          INTEGER NOT NULL DEFAULT 0,
+    created_by        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_by_name   TEXT NOT NULL,
+    receiver_id       TEXT NOT NULL,          -- customer's Epic id (lower-case hex)
+    receiver_name     TEXT NOT NULL,
+    account_id        UUID,                   -- fixed sender (NULL: any account that can)
+    offer_id          TEXT NOT NULL,
+    item_name         TEXT NOT NULL,
+    item_image        TEXT NOT NULL DEFAULT '',
+    price             INTEGER NOT NULL,       -- pavos
+    price_cents       INTEGER,
+    message           TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'pending', -- pending | sending | sent | failed | cancelled
+    next_attempt_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at        TIMESTAMPTZ,            -- the item leaves the shop
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    waiting_reason    TEXT NOT NULL DEFAULT '',
+    last_error        TEXT NOT NULL DEFAULT '',
+    sent_account_id   UUID,
+    sent_account_name TEXT,
+    transaction_id    UUID,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at       TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_gifts_due ON scheduled_gifts (status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_scheduled_gifts_receiver ON scheduled_gifts (receiver_id);
+CREATE INDEX IF NOT EXISTS idx_scheduled_gifts_finished ON scheduled_gifts (finished_at);
+
+-- The shop's note about a customer.
+CREATE TABLE IF NOT EXISTS customer_notes (
+    receiver_id     TEXT PRIMARY KEY,
+    note            TEXT NOT NULL DEFAULT '',
+    updated_by_name TEXT NOT NULL DEFAULT '',
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- Cached friend lists (refreshed every ~10 min by the friend-request job), so
 -- the web can tell at once which accounts can gift a customer.

@@ -233,7 +233,7 @@ var (
 // resetDB empties every table and (re)creates the test user.
 func resetDB(t *testing.T, db *sql.DB) {
 	t.Helper()
-	if _, err := db.Exec(`TRUNCATE transactions, secrets, game_accounts, users CASCADE`); err != nil {
+	if _, err := db.Exec(`TRUNCATE transactions, secrets, game_accounts, users, scheduled_gifts, customer_notes CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO users (id, username, password) VALUES ($1, 'tester', 'x')`, testUserID); err != nil {

@@ -48,7 +48,7 @@ func setup(t *testing.T) (*gin.Engine, *sql.DB) {
 	}
 	gin.SetMode(gin.TestMode)
 	utils.SetSigningKey("page-test-key")
-	if _, err := testDB.Exec(`TRUNCATE transactions, secrets, game_accounts, users CASCADE`); err != nil {
+	if _, err := testDB.Exec(`TRUNCATE transactions, secrets, game_accounts, users, scheduled_gifts, customer_notes CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -63,6 +63,7 @@ func setup(t *testing.T) (*gin.Engine, *sql.DB) {
 	auth.GET("/alltransactions", HandlerGetTransactionsAdmin(testDB))
 	auth.GET("/allfortniteaccounts", HandlerGetAllGameAccounts(testDB))
 	auth.GET("/fortniteaccountsofuser", HandlerGetGameAccountsByOwner(testDB))
+	auth.GET("/reports/sales", HandlerSalesReport(testDB))
 
 	// reset the limiters between tests
 	loginLimiterIPUser = utils.NewAttemptLimiter(8, 10*60*1e9)

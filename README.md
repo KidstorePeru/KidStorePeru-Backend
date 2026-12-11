@@ -82,6 +82,42 @@ from Epic, has no slot or not enough pavos (or Epic says so), the next one is
 tried (at most 3). The response says which account sent it; `409` with
 `no_account` explains why none could.
 
+### Scheduled gifts
+
+`POST /scheduled` stores an order (`receiver_id`, `receiver_username`, optional
+`account_id`, `items[]` with `gift_id`, `gift_name`, `gift_price`,
+`price_cents`, `expires_at`) that the server sends by itself (job
+`scheduled-gifts`, every 30 s) as soon as one of the user's accounts can: right
+away if one already can, otherwise when the 48 h of friendship are over or a
+gift slot frees up (re-checked at least every 6 h, every 15 min when nothing is
+known to change). Epic refusals are retried 3 times; a price change or an item
+that left the shop (`expires_at`) gives up at once. A gift that was being sent
+when the server stopped is marked failed for a person to check (never resent
+blindly). `GET /scheduled` lists them, `GET /scheduled/summary?since=` gives the
+counts and what finished since (the web's notices), `POST /scheduled/cancel` and
+`/scheduled/retry` take `{ids}`. Users see their own orders; admins see all.
+
+### Sales records, customers and reports
+
+Every gift records the web user who sent it (`sent_by_user_id`,
+`sent_by_name`) and the customer's price in céntimos (`price_cents`, sent by the
+web; older sales are valued at the current rate). Giving back a gift slot no
+longer deletes the gift: it is flagged `slot_freed` and stays in the history
+and the reports (manual adjustments are still deleted).
+
+- `GET /customers`: every customer with what they bought (pavos, céntimos),
+  first/last purchase, orders still scheduled and whether there is a note.
+- `GET /customers/:id`: one customer (Epic id): totals, names used, every gift
+  received (also those sent from the game), scheduled orders, the note, and
+  which accounts they have added (from the cached friend lists; no Epic call).
+- `PUT /customers/:id/note`: the shop's note about the customer (`{note}`).
+- `GET /reports/sales`: totals, per day/week/month (days of `tz`, default
+  America/Lima), per web user, per account, top customers and items; `rows=1`
+  adds every sale (spreadsheet export). Filters: `from`, `to`, `group`,
+  `rate`, `worker` (user id or `none`), `account`.
+
+Admins see every account; a user sees the sales of their own accounts.
+
 ### Account credentials
 
 Linking creates permanent Epic *device-auth* credentials (stored in `secrets`),
@@ -139,5 +175,8 @@ with the `admin` claim (issued when logging in as `ADMIN_USER`).
 | POST | `/friendcheck` | which of the caller's accounts can gift a customer (see above) |
 | POST | `/refreshpavos` / `/updatepavos` / `/giftslotstatus` / `/updateremaininggifts` | owner/admin only |
 | GET | `/transactions` | caller's transactions |
+| POST/GET | `/scheduled`, GET `/scheduled/summary`, POST `/scheduled/cancel` `/scheduled/retry` | scheduled gifts (see above) |
+| GET | `/customers`, `/customers/:id`, PUT `/customers/:id/note` | customer directory and profiles |
+| GET | `/reports/sales` | sales report (see above) |
 | POST | `/sendfriendrequest` | **admin only** (fans out over all accounts) |
 | POST | `/addnewuser` `/removeusers` `/updateuser`, GET `/getalluser` `/allfortniteaccounts` `/alltransactions` | **admin only** |
