@@ -429,21 +429,10 @@ func HandlerGetTransactionsAdmin(db *sql.DB) gin.HandlerFunc {
 		if result != 200 {
 			return
 		}
-		rows, err := db.Query(`SELECT id, game_account_id, sender_name, receiver_id, receiver_username, object_store_id, object_store_name, regular_price, final_price, gift_image, created_at FROM transactions ORDER BY created_at ASC`)
+		transactions, err := database.GetAllTransactions(db)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not fetch transactions", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudo leer el historial", "details": err.Error()})
 			return
-		}
-		defer rows.Close()
-
-		var transactions []types.Transaction
-		for rows.Next() {
-			var tx types.Transaction
-			if err := rows.Scan(&tx.ID, &tx.GameAccountID, &tx.SenderName, &tx.ReceiverID, &tx.ReceiverName, &tx.ObjectStoreID, &tx.ObjectStoreName, &tx.RegularPrice, &tx.FinalPrice, &tx.GiftImage, &tx.CreatedAt); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not scan transaction", "details": err.Error()})
-				return
-			}
-			transactions = append(transactions, tx)
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "transactions": transactions})
 	}
@@ -474,7 +463,7 @@ func HandlerGetTransactionsByAccount(db *sql.DB) gin.HandlerFunc {
 
 		transactions, err := database.GetTransactionsByAccountIDs(db, accountIDs)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not fetch transactions", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudo leer el historial", "details": err.Error()})
 			return
 		}
 

@@ -54,6 +54,56 @@ func EnsureSchema(db *sql.DB) error {
 			PRIMARY KEY (game_account_id, friend_id)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_account_friends_friend ON account_friends (friend_id)`,
+		// Sales records: which web user sent each gift, its price in soles when
+		// it was sold, and whether its gift slot was given back (the gift stays
+		// in the history and the reports; it just stops using a slot).
+		`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS sent_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL`,
+		`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS sent_by_name TEXT`,
+		`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS price_cents INTEGER`,
+		`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS slot_freed BOOLEAN NOT NULL DEFAULT false`,
+		`CREATE INDEX IF NOT EXISTS idx_transactions_created ON transactions (created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_transactions_receiver_key ON transactions (lower(replace(receiver_id, '-', '')))`,
+		// Gifts that are sent by the server as soon as an account can (see
+		// db_scheduled.go).
+		`CREATE TABLE IF NOT EXISTS scheduled_gifts (
+			id                UUID PRIMARY KEY,
+			order_id          UUID NOT NULL,
+			position          INTEGER NOT NULL DEFAULT 0,
+			created_by        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_by_name   TEXT NOT NULL,
+			receiver_id       TEXT NOT NULL,
+			receiver_name     TEXT NOT NULL,
+			account_id        UUID,
+			offer_id          TEXT NOT NULL,
+			item_name         TEXT NOT NULL,
+			item_image        TEXT NOT NULL DEFAULT '',
+			price             INTEGER NOT NULL,
+			price_cents       INTEGER,
+			message           TEXT NOT NULL DEFAULT '',
+			status            TEXT NOT NULL DEFAULT 'pending',
+			next_attempt_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+			expires_at        TIMESTAMPTZ,
+			attempts          INTEGER NOT NULL DEFAULT 0,
+			waiting_reason    TEXT NOT NULL DEFAULT '',
+			last_error        TEXT NOT NULL DEFAULT '',
+			sent_account_id   UUID,
+			sent_account_name TEXT,
+			transaction_id    UUID,
+			created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+			updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+			finished_at       TIMESTAMPTZ
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_scheduled_gifts_due ON scheduled_gifts (status, next_attempt_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_scheduled_gifts_receiver ON scheduled_gifts (receiver_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_scheduled_gifts_finished ON scheduled_gifts (finished_at)`,
+		// A free-text note per customer (phone, how they pay...), shared by the
+		// whole shop.
+		`CREATE TABLE IF NOT EXISTS customer_notes (
+			receiver_id     TEXT PRIMARY KEY,
+			note            TEXT NOT NULL DEFAULT '',
+			updated_by_name TEXT NOT NULL DEFAULT '',
+			updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
@@ -211,6 +261,7 @@ func GetRecentTransactionsForReconcile(db *sql.DB, accountID uuid.UUID) ([]Recon
 		FROM transactions
 		WHERE game_account_id = $1
 		  AND created_at >= NOW() - INTERVAL '26 hours'
+		  AND NOT slot_freed
 		  AND object_store_name <> $2
 		ORDER BY created_at ASC`, accountID, LegacyFabricatedGiftName)
 	if err != nil {
@@ -239,22 +290,28 @@ func RetimeTransaction(db *sql.DB, id uuid.UUID, at time.Time, receiverID string
 	return err
 }
 
-// FreeGiftSlots removes up to count of the account's transactions from the last
-// 24h to free gift slots, preferring rows that are not real web gifts (manual
-// adjustments and in-game placeholders) and, among those, the oldest first.
+// FreeGiftSlots gives back up to count of the gift slots the account used in
+// the last 24h, preferring rows that are not real web gifts (manual adjustments
+// and in-game gifts) and, among those, the oldest first. Manual adjustments
+// only ever stood for a slot, so they are deleted; gifts stay in the history
+// and the sales reports and just stop counting as a used slot.
 func FreeGiftSlots(db *sql.DB, accountID uuid.UUID, count int) {
 	if count <= 0 {
 		return
 	}
 	_, err := db.Exec(`
-		DELETE FROM transactions
-		WHERE id IN (
-			SELECT id FROM transactions
+		WITH picked AS (
+			SELECT id, object_store_id = $3 AS manual FROM transactions
 			WHERE game_account_id = $1
 			  AND created_at >= NOW() - INTERVAL '24 hours'
+			  AND NOT slot_freed
 			ORDER BY (object_store_id IN ($3, $4)) DESC, created_at ASC
 			LIMIT $2
-		)`, accountID, count, ManualAdjustmentID, EpicHistoryID)
+		), dropped AS (
+			DELETE FROM transactions WHERE id IN (SELECT id FROM picked WHERE manual)
+		)
+		UPDATE transactions SET slot_freed = true
+		WHERE id IN (SELECT id FROM picked WHERE NOT manual)`, accountID, count, ManualAdjustmentID, EpicHistoryID)
 	if err != nil {
 		fmt.Printf("Warning: could not free gift slots: %v\n", err)
 	}

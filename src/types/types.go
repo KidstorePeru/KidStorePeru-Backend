@@ -115,6 +115,16 @@ type Transaction struct {
 	FinalPrice      float64
 	GiftImage       string
 	CreatedAt       time.Time
+	// SentByUserID / SentByName: the web user who sent it (nil for gifts sent
+	// before this was recorded, and for gifts sent from inside the game).
+	SentByUserID *uuid.UUID
+	SentByName   *string
+	// PriceCents is what the customer paid in céntimos when it was sent (nil
+	// before prices were recorded: the current rate is used for those).
+	PriceCents *int
+	// SlotFreed: its gift slot was given back (it no longer counts in the 5
+	// gifts per 24 h) but it is still a gift of the history.
+	SlotFreed bool
 }
 
 type FriendRequest struct {
@@ -195,6 +205,10 @@ type GiftRequest struct {
 	// GiftImage only illustrates the history; a shop item without a picture can
 	// still be gifted.
 	GiftImage string `json:"gift_image"`
+	// PriceCents is the price the customer pays in céntimos (the web's soles
+	// price list), stored with the sale so later rate changes do not rewrite
+	// old sales. Optional.
+	PriceCents int `json:"price_cents" binding:"gte=0,lte=10000000"`
 }
 
 type UpdatePavosRequest struct {

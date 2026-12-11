@@ -47,9 +47,13 @@ func HandlerSendGift(db *sql.DB) gin.HandlerFunc {
 			return
 		}
 		req.ReceiverID = normalizeEpicID(req.ReceiverID)
+		actor, ok := callerActor(c, db)
+		if !ok {
+			return
+		}
 
 		if req.Auto {
-			sendGiftAuto(c, db, req)
+			sendGiftAuto(c, db, req, actor)
 			return
 		}
 
@@ -67,9 +71,33 @@ func HandlerSendGift(db *sql.DB) gin.HandlerFunc {
 		if !authorizeAccountAccess(c, account) {
 			return
 		}
-		out := sendGiftFrom(db, account, req, false)
+		out := sendGiftFrom(db, account, req, false, actor)
 		c.JSON(out.status, out.body)
 	}
+}
+
+// giftActor is the web user a gift is sent for (recorded with the sale).
+type giftActor struct {
+	UserID uuid.UUID
+	Name   string
+}
+
+// callerActor identifies the user of the request for the sales record. A user
+// that cannot be read is simply not recorded: a gift must never fail because
+// of the bookkeeping. On an invalid session it writes the response and
+// returns false.
+func callerActor(c *gin.Context, db *sql.DB) (giftActor, bool) {
+	_, userID, err := utils.GetUserIdFromToken(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Tu sesión no es válida. Vuelve a iniciar sesión."})
+		return giftActor{}, false
+	}
+	name, err := database.GetUsernameByID(db, userID)
+	if err != nil {
+		fmt.Printf("Could not read user %s for the sales record: %v\n", userID, err)
+		return giftActor{}, true
+	}
+	return giftActor{UserID: userID, Name: name}, true
 }
 
 // maxAutoAttempts is how many accounts an automatic gift tries at most.
@@ -78,42 +106,44 @@ const maxAutoAttempts = 3
 // sendGiftAuto picks the sender among the caller's own accounts (the ones on
 // their gifts page) and sends the gift. If the chosen account turns out not to
 // have a free slot or enough pavos once read from Epic, the next one is tried.
-func sendGiftAuto(c *gin.Context, db *sql.DB, req types.GiftRequest) {
-	_, userID, err := utils.GetUserIdFromToken(c)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Tu sesión no es válida. Vuelve a iniciar sesión."})
-		return
-	}
-	accounts, err := database.GetGameAccountsByOwnerLimited(db, userID)
+func sendGiftAuto(c *gin.Context, db *sql.DB, req types.GiftRequest, actor giftActor) {
+	accounts, err := database.GetGameAccountsByOwnerLimited(db, actor.UserID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron leer tus cuentas", "details": err.Error()})
 		return
 	}
 	prefer, _ := uuid.Parse(req.PreferAccountID)
-
-	candidates, why := autoGiftCandidates(db, accounts, req.ReceiverID, req.GiftPrice, prefer)
-	if len(candidates) == 0 {
+	out, plan := autoSend(db, accounts, req, prefer, actor)
+	if len(plan.candidates) == 0 {
 		c.JSON(http.StatusConflict, gin.H{
 			"success":    false,
 			"error":      "Ninguna de tus cuentas puede enviarle este regalo ahora",
-			"details":    why,
+			"details":    plan.why,
 			"no_account": true,
 		})
 		return
 	}
+	c.JSON(out.status, out.body)
+}
 
+// autoSend sends the gift from the best of the given accounts that can gift the
+// receiver now, trying the next one (up to maxAutoAttempts) when the problem
+// belongs to the account. With no candidate nothing is sent and the plan says
+// why (and when to try again).
+func autoSend(db *sql.DB, accounts []types.GameAccount, req types.GiftRequest, prefer uuid.UUID, actor giftActor) (giftOutcome, autoGiftPlan) {
+	plan := planAutoGift(db, accounts, req.ReceiverID, req.GiftPrice, prefer)
 	var out giftOutcome
-	for i, account := range candidates {
+	for i, account := range plan.candidates {
 		if i == maxAutoAttempts {
 			break
 		}
-		out = sendGiftFrom(db, account, req, true)
+		out = sendGiftFrom(db, account, req, true, actor)
 		if out.sent || !out.tryAnother {
 			break
 		}
 		fmt.Printf("Auto gift: %s could not send (%v), trying the next account\n", account.DisplayName, out.body["details"])
 	}
-	c.JSON(out.status, out.body)
+	return out, plan
 }
 
 // giftOutcome is the result of trying to send one gift from one account.
@@ -124,13 +154,18 @@ type giftOutcome struct {
 	// tryAnother: the problem belongs to this account (no slot, not enough
 	// pavos, credentials rejected), so another account may still succeed.
 	tryAnother bool
+	// rejectKind: Epic refused the gift (see rejectionKind); empty otherwise.
+	rejectKind string
+	// account / txID: who sent it and the recorded sale (when sent).
+	account types.GameAccount
+	txID    uuid.UUID
 }
 
 // sendGiftFrom sends the gift from the given account. It reads the account
 // from Epic first, so gifts sent from inside the game are already counted, then,
 // under the account's lock, checks its gift slots (and, with requirePavos, its
 // pavos), sends the gift and records it.
-func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, requirePavos bool) giftOutcome {
+func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, requirePavos bool, actor giftActor) giftOutcome {
 	hexID, err := utils.ConvertUUIDToString(account.ID)
 	if err != nil {
 		return giftOutcome{status: http.StatusBadRequest, body: gin.H{"success": false, "error": "El identificador de la cuenta no es válido"}}
@@ -141,7 +176,7 @@ func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, 
 		if details != "" {
 			body["details"] = details
 		}
-		return giftOutcome{status: status, body: body, tryAnother: tryAnother}
+		return giftOutcome{status: status, body: body, tryAnother: tryAnother, account: account}
 	}
 
 	// Best effort, and skipped if the account was read a moment ago. It takes
@@ -187,6 +222,7 @@ func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, 
 			// so the account's numbers are correct after a rejection.
 			scheduleSyncAfterGift(db, account.ID)
 			out.tryAnother = rejected.insufficientFunds()
+			out.rejectKind = rejectionKind(rejected.Code)
 		}
 		return out
 	}
@@ -195,8 +231,9 @@ func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, 
 	//      the gift still went through, so we answer 202 with warnings, never an
 	//      error. ----
 	var warnings []string
-	if err := database.AddTransaction(db, types.Transaction{
-		ID:              uuid.New(),
+	txID := uuid.New()
+	sale := types.Transaction{
+		ID:              txID,
 		GameAccountID:   account.ID,
 		SenderName:      &sender,
 		ReceiverID:      &req.ReceiverID,
@@ -207,7 +244,15 @@ func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, 
 		FinalPrice:      float64(req.GiftPrice),
 		GiftImage:       req.GiftImage,
 		CreatedAt:       time.Now(),
-	}); err != nil {
+	}
+	if actor.UserID != uuid.Nil {
+		sale.SentByUserID = &actor.UserID
+		sale.SentByName = &actor.Name
+	}
+	if req.PriceCents > 0 {
+		sale.PriceCents = &req.PriceCents
+	}
+	if err := database.AddTransaction(db, sale); err != nil {
 		fmt.Printf("Warning: could not record gift transaction: %v\n", err)
 		warnings = append(warnings, "no se pudo registrar la transacción")
 	}
@@ -251,7 +296,7 @@ func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, 
 		body["warnings"] = warnings
 		status = http.StatusAccepted
 	}
-	return giftOutcome{status: status, body: body, sent: true}
+	return giftOutcome{status: status, body: body, sent: true, account: account, txID: txID}
 }
 
 // sendGiftRequest sends the gift to Epic. It returns nil ONLY if Epic accepted
