@@ -61,14 +61,21 @@ func parseEpicError(status int, body []byte) *epicError {
 	return e
 }
 
-// isCredentialRejection reports whether err means Epic rejected the credentials
-// themselves (as opposed to a network problem, rate limit or server error).
+// isCredentialRejection reports whether err means Epic rejected the account's
+// credentials themselves (as opposed to a network problem, rate limit or server
+// error).
 func isCredentialRejection(err error) bool {
 	var ee *epicError
 	if !errors.As(err, &ee) {
 		return false
 	}
-	return (ee.Status == http.StatusBadRequest || ee.Status == http.StatusUnauthorized) && ee.Code != ""
+	if ee.Code == "" || (ee.Status != http.StatusBadRequest && ee.Status != http.StatusUnauthorized) {
+		return false
+	}
+	// A problem with this app's own credentials (EPIC_CLIENT / EPIC_SECRET,
+	// e.g. invalid_client_credentials) affects every account and is not fixed
+	// by linking them again, so it must not flag the accounts.
+	return !strings.Contains(strings.ToLower(ee.Code), "client")
 }
 
 func epicBasicAuth() string {
@@ -229,6 +236,7 @@ func refreshAccountToken(db *sql.DB, accountID uuid.UUID, staleToken string) (st
 			if err := saveTokens(db, accountID, tokens); err != nil {
 				return "", fmt.Errorf("could not store refreshed tokens: %w", err)
 			}
+			markAccountWorking(db, accountID)
 			return tokens.AccessToken, nil
 		}
 		lastErr, deviceErr = err, err
@@ -249,7 +257,11 @@ func refreshAccountToken(db *sql.DB, accountID uuid.UUID, staleToken string) (st
 			if err := saveTokens(db, accountID, tokens); err != nil {
 				return "", fmt.Errorf("could not store refreshed tokens: %w", err)
 			}
-			if !hadDeviceAuth {
+			markAccountWorking(db, accountID)
+			// No permanent credentials, or Epic stopped accepting them: create
+			// new ones now that there is a valid token, so the account does not
+			// depend on a refresh token Epic can revoke at any time.
+			if !hadDeviceAuth || isCredentialRejection(deviceErr) {
 				ensureDeviceAuth(db, acc, hexID, tokens.AccessToken)
 			}
 			return tokens.AccessToken, nil
@@ -265,6 +277,13 @@ func refreshAccountToken(db *sql.DB, accountID uuid.UUID, staleToken string) (st
 	}
 	if credentialsRejected {
 		fmt.Printf("Account %s: Epic rejected the stored credentials (had device auth: %v, device auth error: %v, last error: %v) - it must be linked again\n", accountID, hadDeviceAuth, deviceErr, lastErr)
+		// Remembered so the web warns about it right away, instead of the
+		// operator finding out when a gift fails; the background jobs leave the
+		// account alone for a while.
+		noteBroken(accountID)
+		if _, err := database.SetNeedsRelink(db, accountID, lastErr.Error()); err != nil {
+			fmt.Printf("Account %s: could not store the needs-relink flag: %v\n", accountID, err)
+		}
 		return "", fmt.Errorf("%w (Epic: %v)", ErrNeedsRelink, lastErr)
 	}
 	fmt.Printf("Account %s: could not refresh token (will retry later): %v\n", accountID, lastErr)
@@ -359,6 +378,15 @@ func rewindRequestBody(request *http.Request) {
 	}
 	if body, err := request.GetBody(); err == nil {
 		request.Body = body
+	}
+}
+
+// markAccountWorking clears the needs-relink flag after Epic gave the account a
+// token (best effort: it only matters for what the web shows).
+func markAccountWorking(db *sql.DB, accountID uuid.UUID) {
+	clearBroken(accountID)
+	if err := database.ClearNeedsRelink(db, accountID); err != nil {
+		fmt.Printf("Account %s: could not clear the needs-relink flag: %v\n", accountID, err)
 	}
 }
 

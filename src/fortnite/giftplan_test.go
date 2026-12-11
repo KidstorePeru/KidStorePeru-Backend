@@ -79,3 +79,30 @@ func TestPlanGiftReconcile(t *testing.T) {
 		}
 	})
 }
+
+// An in-game gift sent a few minutes before a web gift must not take the web
+// gift's record: the in-game one is the one added, with its own time.
+func TestPlanGiftReconcileMatchesClosestGifts(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	game := now.Add(-3*time.Hour - 10*time.Minute) // sent from the game
+	web := now.Add(-3 * time.Hour)                 // sent from the web 10 min later
+	local := []database.ReconcileTx{{ID: uuid.New(), At: web.Add(2 * time.Second)}}
+	epic := []EpicGift{{At: game, ToAccountID: "game"}, {At: web, ToAccountID: "web"}}
+
+	p := PlanGiftReconcile(epic, local, now)
+	if len(p.Insert) != 1 || p.Insert[0].ToAccountID != "game" || !p.Insert[0].At.Equal(game) {
+		t.Errorf("the in-game gift should be the one added, at its own time: %+v", p.Insert)
+	}
+
+	// An order of several items: each web record is matched once, nothing added.
+	var orderLocal []database.ReconcileTx
+	var orderEpic []EpicGift
+	for i := 0; i < 4; i++ {
+		at := now.Add(-time.Hour + time.Duration(i)*3*time.Second)
+		orderEpic = append(orderEpic, EpicGift{At: at})
+		orderLocal = append(orderLocal, database.ReconcileTx{ID: uuid.New(), At: at.Add(time.Second)})
+	}
+	if p := PlanGiftReconcile(orderEpic, orderLocal, now); len(p.Insert) != 0 || p.Last24h != 4 {
+		t.Errorf("a 4-item order was misread: %+v", p)
+	}
+}

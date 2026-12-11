@@ -113,6 +113,7 @@ func main() {
 	authorized.POST("/disconnectfortniteaccount", fortnite.HandlerDisconnectFAccount(db))
 	authorized.POST("/sendGift", fortnite.HandlerSendGift(db))
 	authorized.POST("/searchfortnitefriend", fortnite.HandlerSearchOnlineFortniteAccount(db))
+	authorized.POST("/friendcheck", fortnite.HandlerFriendCheck(db))
 	authorized.POST("/sendfriendrequest", fortnite.HandlerSendFriendRequestFromAllAccounts(db))
 	authorized.POST("/refreshpavos", fortnite.HandlerRefreshPavosForAccount(db))
 	authorized.POST("/giftslotstatus", fortnite.HandlerGetGiftSlotStatus(db))

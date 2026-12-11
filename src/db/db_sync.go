@@ -38,6 +38,22 @@ func EnsureSchema(db *sql.DB) error {
 		// account, then enforce uniqueness.
 		`DELETE FROM secrets a USING secrets b WHERE a.account_id = b.account_id AND a.ctid < b.ctid`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS secrets_account_id_key ON secrets (account_id)`,
+		// Whether Epic still accepts the account's credentials (see db_health.go).
+		`ALTER TABLE game_accounts ADD COLUMN IF NOT EXISTS needs_relink BOOLEAN NOT NULL DEFAULT false`,
+		`ALTER TABLE game_accounts ADD COLUMN IF NOT EXISTS auth_error TEXT`,
+		`ALTER TABLE game_accounts ADD COLUMN IF NOT EXISTS auth_error_at TIMESTAMPTZ`,
+		// Cached friend lists, used to tell which accounts can gift a customer
+		// without asking Epic account by account (see db_friends.go).
+		`ALTER TABLE game_accounts ADD COLUMN IF NOT EXISTS friend_list_synced_at TIMESTAMPTZ`,
+		`CREATE TABLE IF NOT EXISTS account_friends (
+			game_account_id UUID NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+			friend_id       TEXT NOT NULL,
+			status          TEXT NOT NULL,
+			since           TIMESTAMPTZ,
+			checked_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+			PRIMARY KEY (game_account_id, friend_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_account_friends_friend ON account_friends (friend_id)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
@@ -242,4 +258,26 @@ func FreeGiftSlots(db *sql.DB, accountID uuid.UUID, count int) {
 	if err != nil {
 		fmt.Printf("Warning: could not free gift slots: %v\n", err)
 	}
+}
+
+// GetPavosOf returns the stored pavos of each given account.
+func GetPavosOf(db *sql.DB, accountIDs []uuid.UUID) (map[uuid.UUID]int, error) {
+	out := make(map[uuid.UUID]int)
+	if len(accountIDs) == 0 {
+		return out, nil
+	}
+	rows, err := db.Query(`SELECT id, pavos FROM game_accounts WHERE id = ANY($1)`, pq.Array(accountIDs))
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var p int
+		if err := rows.Scan(&id, &p); err != nil {
+			return out, err
+		}
+		out[id] = p
+	}
+	return out, rows.Err()
 }

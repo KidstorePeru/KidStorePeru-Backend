@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS game_accounts (
     friends_count          INTEGER,                -- friends the account has (NULL = unknown)
     friends_full           BOOLEAN NOT NULL DEFAULT false, -- cannot accept more friends
     friends_synced_at      TIMESTAMPTZ,
+    friend_list_synced_at  TIMESTAMPTZ,            -- last time the friend list was cached in account_friends
+    needs_relink           BOOLEAN NOT NULL DEFAULT false, -- Epic rejected the credentials: link it again
+    auth_error             TEXT,                   -- Epic's answer when that happened
+    auth_error_at          TIMESTAMPTZ,            -- ...and when it was first noticed
     owner_user_id          UUID REFERENCES users(id) ON DELETE CASCADE,
     access_token           TEXT NOT NULL,
     access_token_exp       INTEGER DEFAULT 0,
@@ -52,6 +56,18 @@ CREATE TABLE IF NOT EXISTS transactions (
 -- Speeds up the 24h cooldown / remaining-slots queries.
 CREATE INDEX IF NOT EXISTS idx_transactions_account_created
     ON transactions (game_account_id, created_at DESC);
+
+-- Cached friend lists (refreshed every ~10 min by the friend-request job), so
+-- the web can tell at once which accounts can gift a customer.
+CREATE TABLE IF NOT EXISTS account_friends (
+    game_account_id UUID NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    friend_id       TEXT NOT NULL,          -- the other player's Epic id (lower-case hex)
+    status          TEXT NOT NULL,          -- friend | incoming (request not accepted) | none (checked live)
+    since           TIMESTAMPTZ,            -- when the friendship or request was created
+    checked_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (game_account_id, friend_id)
+);
+CREATE INDEX IF NOT EXISTS idx_account_friends_friend ON account_friends (friend_id);
 
 CREATE TABLE IF NOT EXISTS secrets (
     account_id    TEXT PRIMARY KEY,

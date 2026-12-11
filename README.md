@@ -62,6 +62,26 @@ throttling (429) stops the batch for that round without marking the account as
 full. The friend count is part of the account list (`friendsCount`,
 `friendsMax`, `friendsFull`).
 
+The friend lists themselves (accepted friends and pending requests) are cached
+in `account_friends` from the same read, so `POST /friendcheck` answers at once
+which accounts can gift a customer:
+
+- `giftable` (friends for 48 h), `waiting` (with `giftableAt`), `pending` (the
+  customer's request was not accepted, usually a full account), `none`, or
+  `unknown`; plus each account's free gift slots and pavos.
+- Accounts whose cached answer is missing or older than 30 min are checked with
+  Epic on the spot; `live: true` checks every account.
+
+### Gifts from any account
+
+`POST /sendGift` with `auto: true` (and no `account_id`) picks the sender among
+the caller's accounts that can gift the receiver right now: friends for 48 h, a
+free slot and enough pavos, still connected. `prefer_account_id` keeps the items
+of one order on the same sender when possible. If the chosen account, once read
+from Epic, has no slot or not enough pavos (or Epic says so), the next one is
+tried (at most 3). The response says which account sent it; `409` with
+`no_account` explains why none could.
+
 ### Account credentials
 
 Linking creates permanent Epic *device-auth* credentials (stored in `secrets`),
@@ -70,6 +90,12 @@ depends on a refresh token that Epic can revoke at any time; the account list
 reports this as `deviceAuth: false` and the dashboard flags it. If Epic rejects
 the stored credentials for good the account is **kept** and reported as
 needing to be linked again (`needs_relink`); it is never deleted automatically.
+The flag is stored as soon as any request or background job hits the rejection
+(`needsRelink`, `authError`, `authErrorAt` in the account list), so the web warns
+without the operator having to try the account; it clears when Epic accepts the
+account again or it is linked again. Background jobs leave a rejected account
+alone for 30 minutes at a time. Errors of the app's own credentials
+(`EPIC_CLIENT`/`EPIC_SECRET`) never flag the accounts.
 
 ## Tests
 
@@ -108,8 +134,9 @@ with the `admin` claim (issued when logging in as `ADMIN_USER`).
 | GET | `/fortniteaccountsofuser` | caller's connected accounts |
 | POST | `/connectfaccount` / `/finishconnectfaccount` | Epic device-code flow |
 | POST | `/disconnectfortniteaccount` | owner/admin only |
-| POST | `/sendGift` | owner/admin only, 5 gifts / 24h / account |
+| POST | `/sendGift` | owner/admin only, 5 gifts / 24h / account; `auto: true` picks the account |
 | POST | `/searchfortnitefriend` | owner/admin only |
+| POST | `/friendcheck` | which of the caller's accounts can gift a customer (see above) |
 | POST | `/refreshpavos` / `/updatepavos` / `/giftslotstatus` / `/updateremaininggifts` | owner/admin only |
 | GET | `/transactions` | caller's transactions |
 | POST | `/sendfriendrequest` | **admin only** (fans out over all accounts) |
