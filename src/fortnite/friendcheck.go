@@ -385,6 +385,9 @@ func HandlerFriendCheck(db *sql.DB) gin.HandlerFunc {
 				body["pavosSyncedAt"] = t
 			}
 			r := row{rank: statusRank[st.Status], remaining: rem, body: body}
+			if health[a.ID].NeedsRelink {
+				r.rank += len(statusRank) // cannot do anything until linked again: last
+			}
 			if st.GiftableAt != nil {
 				r.giftableAt = *st.GiftableAt
 			}

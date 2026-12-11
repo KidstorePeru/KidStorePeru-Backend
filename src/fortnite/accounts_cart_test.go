@@ -320,8 +320,8 @@ func TestFriendCheckTellsWhichAccountsCanGiftTheCustomer(t *testing.T) {
 	if byName["Lista"].Remaining != 3 || byName["Lista"].Pavos != 1000 {
 		t.Errorf("slots/pavos of Lista: %+v", byName["Lista"])
 	}
-	if accounts[len(accounts)-1].Status == FriendStatusGiftable && accounts[len(accounts)-1].DisplayName != "Rota" {
-		t.Errorf("accounts that can gift must come first: %+v", accounts)
+	if accounts[0].Status != FriendStatusGiftable || accounts[len(accounts)-1].DisplayName != "Rota" {
+		t.Errorf("usable accounts that can gift come first and the disconnected one last: %+v", accounts)
 	}
 	if f.friendGetCalls != 1 {
 		t.Errorf("Epic was asked %d times, want 1 (only the account without a cache)", f.friendGetCalls)
