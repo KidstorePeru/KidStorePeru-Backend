@@ -180,7 +180,7 @@ func TestAccountNeedingRelinkIsNotPolledEveryRound(t *testing.T) {
 	// says the refresh token is gone for good
 	seedAccount(t, db, accountOpts{tokenExpiry: time.Now().Add(-time.Hour)})
 	friendsAttempts.Delete(testAccountID)
-	friendsPausedUntil.Delete(testAccountID)
+	clearBroken(testAccountID)
 	f.tokenHook = func(grant string) (int, string) {
 		if grant == "refresh_token" {
 			return 400, `{"errorCode":"errors.com.epicgames.account.auth_token.invalid_refresh_token","errorMessage":"Sorry the refresh token is invalid. Reason: TOKEN_NOT_FOUND"}`
@@ -199,7 +199,7 @@ func TestAccountNeedingRelinkIsNotPolledEveryRound(t *testing.T) {
 	}
 
 	// once the pause is over it is tried again (e.g. after being linked again)
-	friendsPausedUntil.Store(testAccountID, time.Now().Add(-time.Second))
+	brokenUntil.Store(testAccountID, time.Now().Add(-time.Second))
 	friendsAttempts.Delete(testAccountID)
 	runFriendRound(t)
 	if n := f.grantCount("refresh_token"); n != 2 {

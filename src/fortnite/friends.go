@@ -71,14 +71,14 @@ func HandlerSearchOnlineFortniteAccount(db *sql.DB) gin.HandlerFunc {
 
 		accountID, err := uuid.Parse(req.AccountId)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid account ID format"})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "El identificador de la cuenta no es válido"})
 			return
 		}
 
 		// Only the account owner (or an admin) may search from this account.
 		gameAccount, err := database.GetGameAccount(db, accountID)
 		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Game account not found"})
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "No se encontró la cuenta de Fortnite"})
 			return
 		}
 		if !authorizeAccountAccess(c, gameAccount) {
@@ -262,11 +262,11 @@ func HandlerSendFriendRequestFromAllAccounts(db *sql.DB) gin.HandlerFunc {
 
 		gameAccounts, err := database.GetAllGameAccounts(db)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not fetch game accounts", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron leer las cuentas", "details": err.Error()})
 			return
 		}
 		if len(gameAccounts) == 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "No game accounts found in database"})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "No hay cuentas de Fortnite vinculadas"})
 			return
 		}
 
@@ -365,7 +365,7 @@ func StartFriendRequestHandler(db *sql.DB, intervalSeconds int) {
 // friend list is full (then it only re-checks now and then, so it resumes by
 // itself once friends are removed by hand).
 func processFriendRequests(db *sql.DB, account types.GameAccount, st database.FriendsState) {
-	if friendRequestsPaused(account.ID) {
+	if backedOff(account.ID) {
 		return // Epic rejected this account's credentials: wait for it to be linked again
 	}
 	sleepJitter(time.Second, 2*time.Second) // avoid rate limiting
@@ -385,7 +385,7 @@ func processFriendRequests(db *sql.DB, account types.GameAccount, st database.Fr
 			fmt.Printf("Account %s has a full friend list, skipping automatic accepting\n", account.DisplayName)
 			return
 		case errors.Is(err, ErrNeedsRelink):
-			pauseFriendRequests(account.ID)
+			noteBroken(account.ID)
 			return
 		case err != nil && st.Full && isThrottledError(err):
 			return
@@ -395,7 +395,7 @@ func processFriendRequests(db *sql.DB, account types.GameAccount, st database.Fr
 	friendRequests, err := getIncomingRequests(db, account)
 	if err != nil {
 		if errors.Is(err, ErrNeedsRelink) {
-			pauseFriendRequests(account.ID)
+			noteBroken(account.ID)
 		}
 		fmt.Printf("Failed to get friend requests for account %s: %v\n", account.DisplayName, err)
 		return
@@ -406,7 +406,7 @@ func processFriendRequests(db *sql.DB, account types.GameAccount, st database.Fr
 
 	accepted, err := acceptFriendRequests(db, account, friendRequests)
 	if errors.Is(err, ErrNeedsRelink) {
-		pauseFriendRequests(account.ID)
+		noteBroken(account.ID)
 	}
 	switch {
 	case err != nil && isFriendsFullError(err):

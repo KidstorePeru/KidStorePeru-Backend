@@ -44,7 +44,22 @@ type fakeEpic struct {
 	accepted      []string
 	summaryCalls  int
 	incomingCalls int
+
+	// Per-account variants (id = the account's hex id), checked before the
+	// hooks above, for tests with several accounts.
+	profileFor func(id string) (int, string)
+	giftFor    func(id string, body []byte) (int, string)
+	summaryFor func(id string) (int, string)
+	// friendFor answers GET .../friends/{target} (default: not friends).
+	friendFor func(id, target string) (int, string)
+	// lookupFor answers the display-name lookup (default: a fixed customer).
+	lookupFor      func(name string) (int, string)
+	giftAccounts   []string // account of every gift received, in order
+	friendGetCalls int
 }
+
+// fakeCustomerID is the Epic id the fake lookup returns by default.
+const fakeCustomerID = "c0ffee00c0ffee00c0ffee00c0ffee00"
 
 func newFakeEpic(t *testing.T) *fakeEpic {
 	f := &fakeEpic{t: t, grants: map[string]int{}}
@@ -74,6 +89,12 @@ func newFakeEpic(t *testing.T) *fakeEpic {
 
 	mux.HandleFunc("POST /fortnite/api/game/v2/profile/{id}/client/QueryProfile", func(w http.ResponseWriter, r *http.Request) {
 		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if f.profileFor != nil {
+			status, body := f.profileFor(r.PathValue("id"))
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+			return
+		}
 		if f.profileHook != nil {
 			status, body := f.profileHook(bearer)
 			w.WriteHeader(status)
@@ -88,7 +109,15 @@ func newFakeEpic(t *testing.T) *fakeEpic {
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.giftBodies = append(f.giftBodies, body)
+		f.giftAccounts = append(f.giftAccounts, r.PathValue("id"))
 		f.mu.Unlock()
+		if f.giftFor != nil {
+			if status, resp := f.giftFor(r.PathValue("id"), body); status != 0 {
+				w.WriteHeader(status)
+				io.WriteString(w, resp)
+				return
+			}
+		}
 		if f.giftHook != nil {
 			status, resp := f.giftHook(bearer, body)
 			w.WriteHeader(status)
@@ -102,6 +131,12 @@ func newFakeEpic(t *testing.T) *fakeEpic {
 		f.mu.Lock()
 		f.summaryCalls++
 		f.mu.Unlock()
+		if f.summaryFor != nil {
+			status, body := f.summaryFor(r.PathValue("id"))
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+			return
+		}
 		if f.summaryHook != nil {
 			status, body := f.summaryHook()
 			w.WriteHeader(status)
@@ -119,6 +154,31 @@ func newFakeEpic(t *testing.T) *fakeEpic {
 			body = "[]"
 		}
 		io.WriteString(w, body)
+	})
+	mux.HandleFunc("GET /friends/api/v1/{id}/friends/{target}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.friendGetCalls++
+		f.mu.Unlock()
+		if f.friendFor != nil {
+			if status, body := f.friendFor(r.PathValue("id"), r.PathValue("target")); status != 0 {
+				w.WriteHeader(status)
+				io.WriteString(w, body)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"errorCode":"errors.com.epicgames.friends.friendship_not_found","errorMessage":"Friendship not found"}`)
+	})
+	mux.HandleFunc("GET /account/api/public/account/displayName/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if f.lookupFor != nil {
+			if status, body := f.lookupFor(name); status != 0 {
+				w.WriteHeader(status)
+				io.WriteString(w, body)
+				return
+			}
+		}
+		fmt.Fprintf(w, `{"id":%q,"displayName":%q}`, fakeCustomerID, name)
 	})
 	mux.HandleFunc("POST /friends/api/v1/{id}/friends/{target}", func(w http.ResponseWriter, r *http.Request) {
 		target := r.PathValue("target")

@@ -72,3 +72,15 @@ func ValidateConfig() error {
 	}
 	return nil
 }
+
+// DefaultMaxFriends is the friend-list capacity of an Epic account.
+const DefaultMaxFriends = 1000
+
+// MaxFriends is the configured friend-list capacity (MAX_FRIENDS), falling back
+// to Epic's 1000 when unset or invalid.
+func MaxFriends() int {
+	if Config.MaxFriends > 0 {
+		return Config.MaxFriends
+	}
+	return DefaultMaxFriends
+}

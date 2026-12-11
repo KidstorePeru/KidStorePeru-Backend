@@ -5,10 +5,12 @@ import (
 	"KidStoreBotBE/src/types"
 	"KidStoreBotBE/src/utils"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,11 +26,22 @@ type SyncResult struct {
 
 // SyncAccountFromEpic reads the account's real pavos and (optionally) its gift
 // history from Epic, stores the pavos and reconciles the 24h gift cooldown.
+//
+// It runs under the account's gift lock, so a read can never land in the middle
+// of a gift being sent and recorded (it used to overwrite the pavos with a
+// balance from before that gift). Callers must not hold the lock.
 func SyncAccountFromEpic(db *sql.DB, accountID uuid.UUID) (*SyncResult, error) {
+	unlock := lockAccount(accountID)
+	defer unlock()
+
 	snap, err := FetchProfileSnapshot(db, accountID)
 	if err != nil {
+		if errors.Is(err, ErrNeedsRelink) {
+			noteBroken(accountID)
+		}
 		return nil, err
 	}
+	markAccountWorking(db, accountID)
 
 	if err := database.SetPaVosSynced(db, accountID, snap.Pavos); err != nil {
 		return nil, fmt.Errorf("could not store pavos: %w", err)
@@ -58,12 +71,9 @@ func countGiftsLast24h(gifts []EpicGift, now time.Time) int {
 }
 
 // reconcileGiftHistory aligns the local transactions with the gifts Epic says
-// the account sent. It runs under the account's gift lock so it can never race
-// with a web gift being sent and recorded at the same moment.
+// the account sent. The caller holds the account's gift lock (see
+// SyncAccountFromEpic), so it can never race with a web gift being recorded.
 func reconcileGiftHistory(db *sql.DB, accountID uuid.UUID, epic []EpicGift) (added, last24h int, err error) {
-	unlock := lockAccount(accountID)
-	defer unlock()
-
 	local, err := database.GetRecentTransactionsForReconcile(db, accountID)
 	if err != nil {
 		return 0, 0, err
@@ -155,8 +165,12 @@ func syncAllAccounts(db *sql.DB) {
 		fmt.Printf("Pavos sync: could not list accounts: %v\n", err)
 		return
 	}
-	ok, failed := 0, 0
+	ok, failed, skipped := 0, 0, 0
 	for _, id := range ids {
+		if backedOff(id) {
+			skipped++ // credentials rejected a moment ago: it needs to be linked again
+			continue
+		}
 		if _, err := SyncAccountFromEpic(db, id); err != nil {
 			failed++
 			fmt.Printf("Pavos sync: account %s: %v\n", id, err)
@@ -165,23 +179,61 @@ func syncAllAccounts(db *sql.DB) {
 		}
 		sleepJitter(2*time.Second, 2*time.Second)
 	}
-	fmt.Printf("Pavos sync finished: %d ok, %d failed\n", ok, failed)
+	fmt.Printf("Pavos sync finished: %d ok, %d failed, %d waiting to be linked again\n", ok, failed, skipped)
 }
+
+// postGiftKey identifies one pending post-gift read of an account.
+type postGiftKey struct {
+	account uuid.UUID
+	pass    int
+}
+
+type pendingSync struct{ timer *time.Timer }
+
+// postGiftTimers holds the pending post-gift reads, so a burst of gifts (an
+// order of several items) leads to one read after the last gift instead of two
+// per gift.
+var postGiftTimers sync.Map // map[postGiftKey]*pendingSync
 
 // scheduleSyncAfterGift re-reads the account from Epic shortly after a gift so
 // the stored pavos become the real balance. Two passes because Epic's profile
-// can lag a few seconds behind the purchase.
+// can lag a few seconds behind the purchase. A pass still pending for the
+// account is pushed back instead of adding another read.
 func scheduleSyncAfterGift(db *sql.DB, accountID uuid.UUID) {
-	for _, delay := range postGiftSyncDelays {
-		delay := delay
-		time.AfterFunc(delay, func() {
+	for i, delay := range postGiftSyncDelays {
+		key := postGiftKey{accountID, i}
+		if v, ok := postGiftTimers.Load(key); ok && v.(*pendingSync).timer.Stop() {
+			v.(*pendingSync).timer.Reset(delay)
+			continue
+		}
+		p := &pendingSync{}
+		p.timer = time.AfterFunc(delay, func() {
+			postGiftTimers.CompareAndDelete(key, p)
 			GoSafe("post-gift-sync", func() {
 				if _, err := SyncAccountFromEpic(db, accountID); err != nil {
 					fmt.Printf("Post-gift sync for %s: %v\n", accountID, err)
 				}
 			})
 		})
+		postGiftTimers.Store(key, p)
 	}
+}
+
+// brokenUntil holds the accounts whose credentials Epic just rejected: the
+// background jobs leave them alone for a while instead of failing on them every
+// round (they need to be linked again; a retry now and then still notices if
+// Epic accepts them again). Linking the account clears it.
+var brokenUntil sync.Map // map[uuid.UUID]time.Time
+
+const brokenBackoff = 30 * time.Minute
+
+func noteBroken(id uuid.UUID) { brokenUntil.Store(id, time.Now().Add(brokenBackoff)) }
+
+func clearBroken(id uuid.UUID) { brokenUntil.Delete(id) }
+
+func backedOff(id uuid.UUID) bool {
+	v, ok := brokenUntil.Load(id)
+	return ok && time.Now().Before(v.(time.Time))
 }
 
 const (

@@ -365,3 +365,43 @@ func TestAccountListShowsDeviceAuthAndFriendLimits(t *testing.T) {
 		t.Errorf("friendsMax = %d, want the configured capacity", p.FriendsMax)
 	}
 }
+
+func TestAccountListShowsWhichAccountsNeedRelinking(t *testing.T) {
+	r, db := setup(t)
+	owner := addUser(t, db, "owner", "pw")
+	ok := uuid.MustParse("bbbbbbbb-0000-0000-0000-000000000001")
+	broken := uuid.MustParse("bbbbbbbb-0000-0000-0000-000000000002")
+	for id, name := range map[uuid.UUID]string{ok: "Bien", broken: "Rota"} {
+		if _, err := db.Exec(`INSERT INTO game_accounts (id, display_name, access_token, refresh_token, owner_user_id) VALUES ($1,$2,'t','r',$3)`, id, name, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.SetNeedsRelink(db, broken, "Epic 400 errors.com.epicgames.account.auth_token.invalid_refresh_token: TOKEN_NOT_FOUND"); err != nil {
+		t.Fatal(err)
+	}
+
+	w := call(r, "GET", "/fortniteaccountsofuser", tokenFor(t, owner, "owner", false), "")
+	var out struct {
+		GameAccounts []struct {
+			DisplayName string
+			NeedsRelink bool
+			AuthError   string
+			AuthErrorAt *string
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	for _, a := range out.GameAccounts {
+		switch a.DisplayName {
+		case "Rota":
+			if !a.NeedsRelink || !strings.Contains(a.AuthError, "TOKEN_NOT_FOUND") || a.AuthErrorAt == nil {
+				t.Errorf("broken account: %+v", a)
+			}
+		case "Bien":
+			if a.NeedsRelink || a.AuthError != "" || a.AuthErrorAt != nil {
+				t.Errorf("healthy account: %+v", a)
+			}
+		}
+	}
+}

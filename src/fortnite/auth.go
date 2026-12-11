@@ -116,7 +116,7 @@ func HandlerFinishConnectFortniteAccount(db *sql.DB) gin.HandlerFunc {
 
 		accountID, err := uuid.Parse(tokens.AccountId)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid account ID format", "details": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "El identificador de la cuenta no es válido", "details": err.Error()})
 			return
 		}
 
@@ -151,9 +151,13 @@ func HandlerFinishConnectFortniteAccount(db *sql.DB) gin.HandlerFunc {
 			OwnerUserID:         userID,
 		}); err != nil {
 			fmt.Println("Error saving game account:", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not save game account", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudo guardar la cuenta de Fortnite", "details": err.Error()})
 			return
 		}
+
+		// Linked again: whatever Epic rejected before is replaced by these new
+		// credentials, so the account is usable (and no longer flagged) at once.
+		markAccountWorking(db, accountID)
 
 		hexID := strings.ReplaceAll(tokens.AccountId, "-", "")
 		displayName := tokens.DisplayName
@@ -234,14 +238,14 @@ func HandlerDisconnectFAccount(db *sql.DB) gin.HandlerFunc {
 
 		accountID, err := uuid.Parse(req.Id)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid account ID format"})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "El identificador de la cuenta no es válido"})
 			return
 		}
 
 		// Only the owner (or an admin) may disconnect an account.
 		gameAccount, err := database.GetGameAccount(db, accountID)
 		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Game account not found"})
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "No se encontró la cuenta de Fortnite"})
 			return
 		}
 		if !authorizeAccountAccess(c, gameAccount) {
@@ -249,7 +253,7 @@ func HandlerDisconnectFAccount(db *sql.DB) gin.HandlerFunc {
 		}
 
 		if err := database.DeleteGameAccountByID(db, accountID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not disconnect Fortnite account", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudo desvincular la cuenta de Fortnite", "details": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "Fortnite account disconnected successfully"})

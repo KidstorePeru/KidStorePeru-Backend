@@ -17,18 +17,12 @@ import (
 )
 
 const (
-	defaultMaxFriends = 1000
 	// A full account is checked again this often (to notice friends removed by
 	// hand); friend counts of the others are refreshed at the same pace.
 	friendsRecheckEvery = 10 * time.Minute
 )
 
-func maxFriends() int {
-	if utils.Config.MaxFriends > 0 {
-		return utils.Config.MaxFriends
-	}
-	return defaultMaxFriends
-}
+func maxFriends() int { return utils.MaxFriends() }
 
 // isFriendsFullError reports whether Epic refused to accept a friend request
 // because the account's own friend list is full.
@@ -42,39 +36,75 @@ func isThrottledError(err error) bool {
 	return errors.As(err, &ee) && ee.Status == http.StatusTooManyRequests
 }
 
+// summaryEntry is one player in Epic's friends summary.
+type summaryEntry struct {
+	AccountID string `json:"accountId"`
+	Created   string `json:"created"`
+}
+
 // friendsSummary is the part of Epic's friends summary this app uses.
 type friendsSummary struct {
-	Friends       []json.RawMessage `json:"friends"`
+	Friends       []summaryEntry `json:"friends"`
+	Incoming      []summaryEntry `json:"incoming"`
 	LimitsReached struct {
 		Accepted bool `json:"accepted"`
 	} `json:"limitsReached"`
 }
 
-// fetchFriendsCount reads how many friends the account has.
-func fetchFriendsCount(db *sql.DB, accountID uuid.UUID) (count int, acceptedLimit bool, err error) {
+// fetchFriendsSummary reads the account's friends and pending requests.
+func fetchFriendsSummary(db *sql.DB, accountID uuid.UUID) (*friendsSummary, error) {
 	hexID, err := utils.ConvertUUIDToString(accountID)
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/friends/api/v1/%s/summary", epicFriendsBase, hexID), nil)
 	resp, err := ExecuteOperationWithRefresh(req, db, accountID, "friendsSummary")
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode != http.StatusOK {
-		return 0, false, parseEpicError(resp.StatusCode, body)
+		return nil, parseEpicError(resp.StatusCode, body)
 	}
 	var s friendsSummary
 	if err := json.Unmarshal(body, &s); err != nil || s.Friends == nil {
-		return 0, false, fmt.Errorf("unexpected friends summary response")
+		return nil, fmt.Errorf("unexpected friends summary response")
 	}
-	return len(s.Friends), s.LimitsReached.Accepted, nil
+	return &s, nil
 }
 
-// RefreshFriendsState reads the account's friend count from Epic and stores it
-// with the "full" flag. Skipped when the stored state is younger than minAge.
+// friendEntries turns the summary into rows for the friend-list cache:
+// accepted friends first, then the pending incoming requests.
+func (s *friendsSummary) friendEntries() []database.FriendEntry {
+	out := make([]database.FriendEntry, 0, len(s.Friends)+len(s.Incoming))
+	add := func(list []summaryEntry, status string) {
+		for _, e := range list {
+			id := normalizeEpicID(e.AccountID)
+			if id == "" {
+				continue
+			}
+			entry := database.FriendEntry{FriendID: id, Status: status}
+			if t, err := parseEpicTime(e.Created); err == nil {
+				entry.Since = &t
+			}
+			out = append(out, entry)
+		}
+	}
+	add(s.Friends, database.FriendAccepted)
+	add(s.Incoming, database.FriendIncoming)
+	return out
+}
+
+// normalizeEpicID writes an Epic account id the way it is stored: lower-case
+// hex without dashes.
+func normalizeEpicID(id string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(id), "-", ""))
+}
+
+// RefreshFriendsState reads the account's friend list from Epic and stores the
+// count, the "full" flag and the list itself (used to tell which accounts can
+// gift a customer). Skipped when the stored state is younger than minAge.
 // Returns whether the account is full according to the stored/refreshed state.
 func RefreshFriendsState(db *sql.DB, accountID uuid.UUID, minAge time.Duration) (full bool, err error) {
 	states, _ := database.GetFriendsStates(db, []uuid.UUID{accountID})
@@ -82,13 +112,17 @@ func RefreshFriendsState(db *sql.DB, accountID uuid.UUID, minAge time.Duration) 
 	if st.SyncedAt != nil && time.Since(*st.SyncedAt) < minAge {
 		return st.Full, nil
 	}
-	count, acceptedLimit, err := fetchFriendsCount(db, accountID)
+	summary, err := fetchFriendsSummary(db, accountID)
 	if err != nil {
 		return st.Full, err
 	}
-	full = count >= maxFriends() || acceptedLimit
+	count := len(summary.Friends)
+	full = count >= maxFriends() || summary.LimitsReached.Accepted
 	if err := database.SetFriendsState(db, accountID, count, full); err != nil {
 		return st.Full, err
+	}
+	if err := database.ReplaceFriendList(db, accountID, summary.friendEntries()); err != nil {
+		fmt.Printf("Could not cache the friend list of %s: %v\n", accountID, err)
 	}
 	return full, nil
 }
@@ -110,20 +144,4 @@ func friendsCheckDue(id uuid.UUID, st database.FriendsState) bool {
 		}
 	}
 	return time.Since(last) >= friendsRecheckEvery
-}
-
-// friendsPausedUntil holds, per account, until when friend-request handling is
-// suspended because Epic rejected its credentials (it needs to be linked again).
-// Without this the account would be polled, and fail, every round.
-var friendsPausedUntil sync.Map // map[uuid.UUID]time.Time
-
-const friendsPauseFor = 10 * time.Minute
-
-func pauseFriendRequests(id uuid.UUID) {
-	friendsPausedUntil.Store(id, time.Now().Add(friendsPauseFor))
-}
-
-func friendRequestsPaused(id uuid.UUID) bool {
-	v, ok := friendsPausedUntil.Load(id)
-	return ok && time.Now().Before(v.(time.Time))
 }

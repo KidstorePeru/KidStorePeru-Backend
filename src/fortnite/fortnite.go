@@ -31,12 +31,12 @@ func UpdatePavosGameAccountManually(db *sql.DB, accountID uuid.UUID, amountToSub
 	return newPavos, nil
 }
 
-// endpoint handler to send gift
+// HandlerSendGift sends one gift. The sender is either the account given in
+// the request, or (auto) the best of the caller's accounts that can gift the
+// receiver right now.
 func HandlerSendGift(db *sql.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		result := utils.ProtectedEndpointHandler(c)
-		if result != 200 {
-			fmt.Printf("Protected endpoint rejected request, status: %d\n", result)
+		if utils.ProtectedEndpointHandler(c) != http.StatusOK {
 			return
 		}
 
@@ -46,154 +46,212 @@ func HandlerSendGift(db *sql.DB) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Faltan datos del regalo o son inválidos. Recarga la tienda e inténtalo de nuevo.", "details": err.Error()})
 			return
 		}
+		req.ReceiverID = normalizeEpicID(req.ReceiverID)
 
-		AccountId, err := uuid.Parse(req.AccountID)
-		if err != nil {
-			fmt.Printf("Failed to parse game ID: %v\n", err)
-			c.JSON(http.StatusBadRequest, gin.H{
-				"success": false,
-				"error":   "Invalid account ID format",
-				"details": err.Error(),
-			})
+		if req.Auto {
+			sendGiftAuto(c, db, req)
 			return
 		}
 
+		accountID, err := uuid.Parse(req.AccountID)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Elige la cuenta que envía el regalo", "details": err.Error()})
+			return
+		}
 		// Only the account owner (or an admin) may gift from this account.
-		gameAccount, err := database.GetGameAccount(db, AccountId)
+		account, err := database.GetGameAccount(db, accountID)
 		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Game account not found"})
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "No se encontró la cuenta de Fortnite"})
 			return
 		}
-		if !authorizeAccountAccess(c, gameAccount) {
+		if !authorizeAccountAccess(c, account) {
 			return
 		}
+		out := sendGiftFrom(db, account, req, false)
+		c.JSON(out.status, out.body)
+	}
+}
 
-		// Read the account from Epic first so gifts sent from inside the game are
-		// already counted in the slot check below. Best effort (a failure here is
-		// not fatal) and skipped if the account was read a moment ago. It takes
-		// the account lock itself, so it must run before we lock it.
-		freshenBeforeGift(db, AccountId)
+// maxAutoAttempts is how many accounts an automatic gift tries at most.
+const maxAutoAttempts = 3
 
-		// Serialize gifts for this account so concurrent requests can't both
-		// pass the slot check below.
-		unlock := lockAccount(AccountId)
-		defer unlock()
+// sendGiftAuto picks the sender among the caller's own accounts (the ones on
+// their gifts page) and sends the gift. If the chosen account turns out not to
+// have a free slot or enough pavos once read from Epic, the next one is tried.
+func sendGiftAuto(c *gin.Context, db *sql.DB, req types.GiftRequest) {
+	_, userID, err := utils.GetUserIdFromToken(c)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Tu sesión no es válida. Vuelve a iniciar sesión."})
+		return
+	}
+	accounts, err := database.GetGameAccountsByOwnerLimited(db, userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron leer tus cuentas", "details": err.Error()})
+		return
+	}
+	prefer, _ := uuid.Parse(req.PreferAccountID)
 
-		remainingGifts, err := database.GetRemainingGifts(db, AccountId)
-		fmt.Printf("Remaining gifts for account %s: %d\n", AccountId, remainingGifts)
-		if err != nil {
-			fmt.Printf("Error fetching remaining gifts: %v\n", err)
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"success": false,
-				"error":   "Could not fetch remaining gifts",
-				"details": err.Error(),
-			})
-			return
+	candidates, why := autoGiftCandidates(db, accounts, req.ReceiverID, req.GiftPrice, prefer)
+	if len(candidates) == 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"success":    false,
+			"error":      "Ninguna de tus cuentas puede enviarle este regalo ahora",
+			"details":    why,
+			"no_account": true,
+		})
+		return
+	}
+
+	var out giftOutcome
+	for i, account := range candidates {
+		if i == maxAutoAttempts {
+			break
 		}
-		if remainingGifts <= 0 {
-
-			fmt.Printf("No gifts remaining for account %s: %d\n", AccountId, remainingGifts)
-			c.JSON(http.StatusForbidden, gin.H{
-				"success":        false,
-				"error":          "You have no gifts left to send",
-				"remainingGifts": remainingGifts,
-			})
-			return
+		out = sendGiftFrom(db, account, req, true)
+		if out.sent || !out.tryAnother {
+			break
 		}
+		fmt.Printf("Auto gift: %s could not send (%v), trying the next account\n", account.DisplayName, out.body["details"])
+	}
+	c.JSON(out.status, out.body)
+}
 
-		// Normalize IDs
-		req.AccountID = strings.ReplaceAll(req.AccountID, "-", "")
-		req.ReceiverID = strings.ReplaceAll(req.ReceiverID, "-", "")
+// giftOutcome is the result of trying to send one gift from one account.
+type giftOutcome struct {
+	status int
+	body   gin.H
+	sent   bool
+	// tryAnother: the problem belongs to this account (no slot, not enough
+	// pavos, credentials rejected), so another account may still succeed.
+	tryAnother bool
+}
 
-		giftInfo := gin.H{
-			"senderName":   req.SenderName,
+// sendGiftFrom sends the gift from the given account. It reads the account
+// from Epic first, so gifts sent from inside the game are already counted, then,
+// under the account's lock, checks its gift slots (and, with requirePavos, its
+// pavos), sends the gift and records it.
+func sendGiftFrom(db *sql.DB, account types.GameAccount, req types.GiftRequest, requirePavos bool) giftOutcome {
+	hexID, err := utils.ConvertUUIDToString(account.ID)
+	if err != nil {
+		return giftOutcome{status: http.StatusBadRequest, body: gin.H{"success": false, "error": "El identificador de la cuenta no es válido"}}
+	}
+	sender := account.DisplayName
+	fail := func(status int, msg, details string, tryAnother bool) giftOutcome {
+		body := gin.H{"success": false, "error": msg, "account_id": hexID, "account_name": sender}
+		if details != "" {
+			body["details"] = details
+		}
+		return giftOutcome{status: status, body: body, tryAnother: tryAnother}
+	}
+
+	// Best effort, and skipped if the account was read a moment ago. It takes
+	// the account lock itself, so it must run before we lock it.
+	freshenBeforeGift(db, account.ID)
+
+	// Serialize gifts for this account so concurrent requests can't both pass
+	// the slot check below.
+	unlock := lockAccount(account.ID)
+	defer unlock()
+
+	remaining, err := database.CalculateRemainingGifts(db, account.ID)
+	if err != nil {
+		fmt.Printf("Error fetching remaining gifts: %v\n", err)
+		return fail(http.StatusInternalServerError, "No se pudieron contar los regalos de la cuenta", err.Error(), false)
+	}
+	if remaining <= 0 {
+		return fail(http.StatusConflict, fmt.Sprintf("La cuenta %s ya envió sus %d regalos de las últimas 24 h", sender, database.MaxGiftsPer24h), "", true)
+	}
+	if requirePavos {
+		if pavos, err := database.GetPavos(db, account.ID); err == nil && pavos < req.GiftPrice {
+			return fail(http.StatusConflict, fmt.Sprintf("La cuenta %s no tiene pavos suficientes", sender), fmt.Sprintf("Tiene %d pavos y el objeto cuesta %d.", pavos, req.GiftPrice), true)
+		}
+	}
+
+	message := strings.TrimSpace(req.Message)
+	if message == "" {
+		message = fmt.Sprintf("¡Disfruta tu regalo de %s!", sender)
+	}
+
+	// Send the gift. This returns an error unless Epic actually accepted it, so
+	// nothing below runs (and no slot/pavos is spent) on a failed gift.
+	if err := sendGiftRequest(db, hexID, account.ID, req.ReceiverID, req.GiftId, req.GiftPrice, &sender, message); err != nil {
+		fmt.Printf("Gift send FAILED for account %s -> %s: %v\n", account.ID, req.ReceiverID, err)
+		out := fail(http.StatusBadGateway, "No se pudo enviar el regalo", describeAccountError(err), false)
+		var rejected *giftRejectedError
+		switch {
+		case errors.Is(err, ErrNeedsRelink):
+			out.body["needs_relink"] = true
+			out.tryAnother = true
+		case errors.As(err, &rejected):
+			// Read the real state from Epic (pavos, gifts sent in the last 24h)
+			// so the account's numbers are correct after a rejection.
+			scheduleSyncAfterGift(db, account.ID)
+			out.tryAnother = rejected.insufficientFunds()
+		}
+		return out
+	}
+
+	// ---- Epic accepted the gift. Everything below is bookkeeping: if it fails
+	//      the gift still went through, so we answer 202 with warnings, never an
+	//      error. ----
+	var warnings []string
+	if err := database.AddTransaction(db, types.Transaction{
+		ID:              uuid.New(),
+		GameAccountID:   account.ID,
+		SenderName:      &sender,
+		ReceiverID:      &req.ReceiverID,
+		ReceiverName:    &req.ReceiverName,
+		ObjectStoreID:   req.GiftId,
+		ObjectStoreName: req.GiftName,
+		RegularPrice:    float64(req.GiftPrice),
+		FinalPrice:      float64(req.GiftPrice),
+		GiftImage:       req.GiftImage,
+		CreatedAt:       time.Now(),
+	}); err != nil {
+		fmt.Printf("Warning: could not record gift transaction: %v\n", err)
+		warnings = append(warnings, "no se pudo registrar la transacción")
+	}
+
+	// Immediate estimate (the price of the gift), replaced by the real balance
+	// from Epic a few seconds later.
+	if _, err := UpdatePavosGameAccountManually(db, account.ID, req.GiftPrice); err != nil {
+		fmt.Printf("Warning: could not update pavos: %v\n", err)
+		warnings = append(warnings, "no se pudieron actualizar los pavos")
+	}
+	scheduleSyncAfterGift(db, account.ID)
+
+	// Recompute the cached counter from the 24h transaction history so it stays
+	// consistent with the source of truth.
+	newRemaining, calcErr := database.CalculateRemainingGifts(db, account.ID)
+	if calcErr != nil {
+		newRemaining = remaining - 1
+	}
+	if err := database.UpdateRemainingGifts(db, account.ID, newRemaining); err != nil {
+		fmt.Printf("Warning: could not update remaining-gifts counter: %v\n", err)
+		warnings = append(warnings, "no se pudo actualizar el contador de regalos")
+	}
+
+	fmt.Printf("Gift sent successfully from %s to %s\n", hexID, req.ReceiverID)
+	body := gin.H{
+		"success":      true,
+		"message":      "Regalo enviado exitosamente",
+		"account_id":   hexID,
+		"account_name": sender,
+		"giftInfo": gin.H{
+			"senderName":   sender,
 			"receiverName": req.ReceiverName,
 			"giftName":     req.GiftName,
 			"giftPrice":    req.GiftPrice,
 			"giftImage":    req.GiftImage,
 			"giftId":       req.GiftId,
-		}
-
-		// Send the gift. This returns an error unless Epic actually accepted it,
-		// so nothing below runs (and no slot/pavos is spent) on a failed gift.
-		if err := sendGiftRequest(db, req.AccountID, AccountId, req.ReceiverID, req.GiftId, req.GiftPrice, &req.SenderName, req.Message); err != nil {
-			fmt.Printf("Gift send FAILED for account %s -> %s: %v\n", AccountId, req.ReceiverID, err)
-			resp := gin.H{
-				"success": false,
-				"error":   "No se pudo enviar el regalo",
-				"details": describeAccountError(err),
-			}
-			var rejected *giftRejectedError
-			switch {
-			case errors.Is(err, ErrNeedsRelink):
-				resp["needs_relink"] = true
-			case errors.As(err, &rejected):
-				// Read the real state from Epic (pavos, gifts sent in the last
-				// 24h) so the account's numbers are correct after a rejection.
-				scheduleSyncAfterGift(db, AccountId)
-			}
-			c.JSON(http.StatusBadGateway, resp)
-			return
-		}
-
-		// ---- Epic accepted the gift. Everything below is bookkeeping: if it
-		//      fails the gift still went through, so we answer 202 with warnings,
-		//      never an error. ----
-		var warnings []string
-
-		if err := database.AddTransaction(db, types.Transaction{
-			ID:              uuid.New(),
-			GameAccountID:   AccountId,
-			SenderName:      &req.SenderName,
-			ReceiverID:      &req.ReceiverID,
-			ReceiverName:    &req.ReceiverName,
-			ObjectStoreID:   req.GiftId,
-			ObjectStoreName: req.GiftName,
-			RegularPrice:    float64(req.GiftPrice),
-			FinalPrice:      float64(req.GiftPrice),
-			GiftImage:       req.GiftImage,
-			CreatedAt:       time.Now(),
-		}); err != nil {
-			fmt.Printf("Warning: could not record gift transaction: %v\n", err)
-			warnings = append(warnings, "no se pudo registrar la transacción")
-		}
-
-		// Immediate estimate (the price of the gift), replaced by the real
-		// balance from Epic a few seconds later.
-		if _, err := UpdatePavosGameAccountManually(db, AccountId, req.GiftPrice); err != nil {
-			fmt.Printf("Warning: could not update pavos: %v\n", err)
-			warnings = append(warnings, "no se pudieron actualizar los pavos")
-		}
-		scheduleSyncAfterGift(db, AccountId)
-
-		// Recompute the cached counter from the 24h transaction history so it
-		// stays consistent with the source of truth.
-		newRemaining, calcErr := database.CalculateRemainingGifts(db, AccountId)
-		if calcErr != nil {
-			newRemaining = remainingGifts - 1
-		}
-		if err := database.UpdateRemainingGifts(db, AccountId, newRemaining); err != nil {
-			fmt.Printf("Warning: could not update remaining-gifts counter: %v\n", err)
-			warnings = append(warnings, "no se pudo actualizar el contador de regalos")
-		}
-
-		if len(warnings) > 0 {
-			c.JSON(http.StatusAccepted, gin.H{
-				"success":  true,
-				"message":  "Regalo enviado exitosamente",
-				"warnings": warnings,
-				"giftInfo": giftInfo,
-			})
-			return
-		}
-
-		fmt.Printf("Gift sent successfully from %s to %s\n", req.AccountID, req.ReceiverID)
-		c.JSON(http.StatusOK, gin.H{
-			"success":  true,
-			"message":  "Regalo enviado exitosamente",
-			"giftInfo": giftInfo,
-		})
+		},
 	}
+	status := http.StatusOK
+	if len(warnings) > 0 {
+		body["warnings"] = warnings
+		status = http.StatusAccepted
+	}
+	return giftOutcome{status: status, body: body, sent: true}
 }
 
 // sendGiftRequest sends the gift to Epic. It returns nil ONLY if Epic accepted
@@ -260,23 +318,52 @@ func (e *giftRejectedError) Error() string {
 	return explainGiftRejection(e.Status, e.Code, e.Message)
 }
 
+// insufficientFunds reports whether Epic refused the gift because the sending
+// account does not have enough V-Bucks (another account may still send it).
+func (e *giftRejectedError) insufficientFunds() bool {
+	return rejectionKind(e.Code) == rejectedFunds
+}
+
+// Kinds of gift rejection, from Epic's error code.
+const (
+	rejectedNotAllowed = "not_allowed"
+	rejectedPrice      = "price"
+	rejectedFunds      = "funds"
+	rejectedOther      = "other"
+)
+
+func rejectionKind(code string) string {
+	lc := strings.ToLower(code)
+	switch {
+	case strings.Contains(lc, "purchase_not_allowed"):
+		return rejectedNotAllowed
+	case strings.Contains(lc, "mismatch") || strings.Contains(lc, "price"):
+		return rejectedPrice
+	case strings.Contains(lc, "insufficient") || strings.Contains(lc, "not_enough") || strings.Contains(lc, "balance"):
+		return rejectedFunds
+	default:
+		return rejectedOther
+	}
+}
+
 // explainGiftRejection turns Epic's error into a message the operator can act
 // on. purchase_not_allowed is a catch-all in Epic's API: it is returned when
 // the receiver already owns the item, when the accounts have not been friends
 // for 48h, when the sender reached the daily gift limit, when the item left the
 // shop... so it must NOT be read as "the account used all its gifts".
 func explainGiftRejection(status int, code, message string) string {
-	lc := strings.ToLower(code)
 	msg := strings.TrimSpace(message)
-	switch {
-	case strings.Contains(lc, "purchase_not_allowed"):
+	switch rejectionKind(code) {
+	case rejectedNotAllowed:
 		return "Epic no permitió este regalo (purchase_not_allowed). Puede ser porque: el receptor ya tiene el objeto, " +
 			"no son amigos desde hace 48 h, la cuenta ya envió sus 5 regalos de las últimas 24 h, o el objeto ya no está en la tienda. " +
 			"Detalle de Epic: " + msg
-	case strings.Contains(lc, "mismatch") || strings.Contains(lc, "price"):
+	case rejectedPrice:
 		return "El precio del objeto cambió en Epic. Recarga la tienda e inténtalo de nuevo. Detalle de Epic: " + msg
-	case strings.Contains(lc, "insufficient") || strings.Contains(lc, "not_enough") || strings.Contains(lc, "balance"):
+	case rejectedFunds:
 		return "La cuenta no tiene pavos suficientes para este regalo. Detalle de Epic: " + msg
+	}
+	switch {
 	case msg != "":
 		return fmt.Sprintf("Epic rechazó el regalo [%s]: %s", code, msg)
 	default:
@@ -316,7 +403,7 @@ func HandlerRefreshPavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Invalid request format",
+				"error":   "La solicitud no es válida",
 				"details": err.Error(),
 			})
 			return
@@ -327,7 +414,7 @@ func HandlerRefreshPavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Invalid account ID format",
+				"error":   "El identificador de la cuenta no es válido",
 				"details": err.Error(),
 			})
 			return
@@ -338,7 +425,7 @@ func HandlerRefreshPavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{
 				"success": false,
-				"error":   "Game account not found",
+				"error":   "No se encontró la cuenta de Fortnite",
 				"details": err.Error(),
 			})
 			return
@@ -410,7 +497,7 @@ func HandlerGetGiftSlotStatus(db *sql.DB) gin.HandlerFunc {
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Invalid request format",
+				"error":   "La solicitud no es válida",
 				"details": err.Error(),
 			})
 			return
@@ -421,7 +508,7 @@ func HandlerGetGiftSlotStatus(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Invalid account ID format",
+				"error":   "El identificador de la cuenta no es válido",
 				"details": err.Error(),
 			})
 			return
@@ -432,7 +519,7 @@ func HandlerGetGiftSlotStatus(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{
 				"success": false,
-				"error":   "Game account not found",
+				"error":   "No se encontró la cuenta de Fortnite",
 				"details": err.Error(),
 			})
 			return
@@ -447,7 +534,7 @@ func HandlerGetGiftSlotStatus(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
-				"error":   "Could not get gift slot status",
+				"error":   "No se pudo leer el estado de los regalos",
 				"details": err.Error(),
 			})
 			return
@@ -476,7 +563,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Invalid request format",
+				"error":   "La solicitud no es válida",
 				"details": err.Error(),
 			})
 			return
@@ -487,7 +574,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Invalid account ID format",
+				"error":   "El identificador de la cuenta no es válido",
 				"details": err.Error(),
 			})
 			return
@@ -497,7 +584,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if req.Type != "override" && req.Type != "add" {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"error":   "Type must be either 'override' or 'add'",
+				"error":   "Operación no válida",
 			})
 			return
 		}
@@ -507,7 +594,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{
 				"success": false,
-				"error":   "Game account not found",
+				"error":   "No se encontró la cuenta de Fortnite",
 				"details": err.Error(),
 			})
 			return
@@ -522,7 +609,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
-				"error":   "Could not get current pavos",
+				"error":   "No se pudieron leer los pavos de la cuenta",
 				"details": err.Error(),
 			})
 			return
@@ -530,7 +617,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 
 		const maxManualPavos = 100_000_000
 		if req.Amount > maxManualPavos || req.Amount < -maxManualPavos {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Amount out of range"})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "La cantidad está fuera de rango"})
 			return
 		}
 
@@ -549,7 +636,7 @@ func HandlerUpdatePavosForAccount(db *sql.DB) gin.HandlerFunc {
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
-				"error":   "Could not update pavos",
+				"error":   "No se pudieron actualizar los pavos",
 				"details": err.Error(),
 			})
 			return
@@ -587,24 +674,24 @@ func HandlerUpdateRemainingGifts(db *sql.DB) gin.HandlerFunc {
 			Amount    int    `json:"amount"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid request format", "details": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "La solicitud no es válida", "details": err.Error()})
 			return
 		}
 
 		if req.Type != "add" && req.Type != "subtract" && req.Type != "override" {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Type must be 'add', 'subtract' or 'override'"})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Operación no válida"})
 			return
 		}
 
 		accountID, err := uuid.Parse(req.AccountID)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid account ID"})
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "El identificador de la cuenta no es válido"})
 			return
 		}
 
 		gameAccount, err := database.GetGameAccount(db, accountID)
 		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Account not found"})
+			c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "No se encontró la cuenta de Fortnite"})
 			return
 		}
 
@@ -623,7 +710,7 @@ func HandlerUpdateRemainingGifts(db *sql.DB) gin.HandlerFunc {
 		defer unlock()
 		current, err := database.CalculateRemainingGifts(db, accountID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not read remaining gifts"})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron contar los regalos de la cuenta"})
 			return
 		}
 		var newVal int
@@ -680,7 +767,7 @@ func HandlerUpdateRemainingGifts(db *sql.DB) gin.HandlerFunc {
 			newVal = recalculated
 		}
 		if err := database.UpdateRemainingGifts(db, accountID, newVal); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not update remaining gifts"})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudo actualizar el contador de regalos"})
 			return
 		}
 

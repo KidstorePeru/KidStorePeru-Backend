@@ -46,7 +46,7 @@ func HandlerLoginForm(db *sql.DB, adminUsername string) gin.HandlerFunc {
 			loginLimiterIPUser.Fail(ipUserKey)
 			loginLimiterUser.Fail(user)
 			// Same answer whether the user exists or not.
-			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Invalid credentials"})
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Usuario o contraseña incorrectos"})
 		}
 
 		dbuser, err := database.GetUserByUsername(db, form.User)
@@ -69,7 +69,7 @@ func HandlerLoginForm(db *sql.DB, adminUsername string) gin.HandlerFunc {
 
 		dbUserIDStr, err := utils.ConvertUUIDToString(dbuser.ID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Invalid user ID"})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Identificador de usuario no válido"})
 			return
 		}
 
@@ -82,7 +82,7 @@ func HandlerLoginForm(db *sql.DB, adminUsername string) gin.HandlerFunc {
 			tokenString, err = utils.CreateToken(dbuser.Username, dbUserIDStr)
 		}
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not create token"})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudo iniciar la sesión"})
 			return
 		}
 
@@ -312,13 +312,13 @@ func HandlerGetGameAccountsByOwner(db *sql.DB) gin.HandlerFunc {
 
 		userID, exists := c.Get("userID")
 		if !exists {
-			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Unauthorized"})
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Tu sesión no es válida. Vuelve a iniciar sesión."})
 			return
 		}
 
 		userIDStr, ok := userID.(string) //ok
 		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Invalid user ID"})
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Identificador de usuario no válido"})
 			return
 		}
 
@@ -330,7 +330,7 @@ func HandlerGetGameAccountsByOwner(db *sql.DB) gin.HandlerFunc {
 
 		gameAccounts, err := database.GetGameAccountsByOwnerLimited(db, userUUID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not fetch game accounts", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron leer las cuentas", "details": err.Error()})
 			return
 		}
 
@@ -373,6 +373,11 @@ func buildSimplifiedAccounts(db *sql.DB, gameAccounts []types.GameAccount) []typ
 		fmt.Printf("Could not read friend-list states: %v\n", err)
 	}
 
+	health, err := database.GetAccountsHealth(db, accountIDs)
+	if err != nil {
+		fmt.Printf("Could not read account health: %v\n", err)
+	}
+
 	result := make([]types.SimplifiedAccount, 0, len(gameAccounts))
 	for _, account := range gameAccounts {
 		accountIDStr, err := utils.ConvertUUIDToString(account.ID)
@@ -403,7 +408,12 @@ func buildSimplifiedAccounts(db *sql.DB, gameAccounts []types.GameAccount) []typ
 			dto.PavosSyncedAt = &t
 		}
 		dto.DeviceAuth = deviceAuth[account.ID]
-		dto.FriendsMax = utils.Config.MaxFriends
+		if h, found := health[account.ID]; found && h.NeedsRelink {
+			dto.NeedsRelink = true
+			dto.AuthError = h.Error
+			dto.AuthErrorAt = h.Since
+		}
+		dto.FriendsMax = utils.MaxFriends()
 		if st, found := friendsMap[account.ID]; found {
 			dto.FriendsCount = st.Count
 			dto.FriendsFull = st.Full
@@ -447,13 +457,13 @@ func HandlerGetTransactionsByAccount(db *sql.DB) gin.HandlerFunc {
 		}
 		_, userID, err := utils.GetUserIdFromToken(c)
 		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Unauthorized", "details": err.Error()})
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "Tu sesión no es válida. Vuelve a iniciar sesión.", "details": err.Error()})
 			return
 		}
 
 		gameAccounts, err := database.GetGameAccountsByOwnerLimited(db, userID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not fetch game accounts", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron leer las cuentas", "details": err.Error()})
 			return
 		}
 
@@ -480,7 +490,7 @@ func HandlerGetAllGameAccounts(db *sql.DB) gin.HandlerFunc {
 		}
 		gameAccounts, err := database.GetAllGameAccounts(db)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Could not fetch game accounts", "details": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "No se pudieron leer las cuentas", "details": err.Error()})
 			return
 		}
 

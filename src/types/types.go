@@ -144,6 +144,12 @@ type SimplifiedAccount struct {
 	// DeviceAuth is false when the account has no permanent device-auth
 	// credentials and so depends on a refresh token Epic can revoke at any time.
 	DeviceAuth bool `json:"deviceAuth"`
+	// NeedsRelink is true when Epic rejected the account's credentials: it
+	// cannot be used until it is linked again. AuthError is Epic's answer and
+	// AuthErrorAt when it was first noticed.
+	NeedsRelink bool       `json:"needsRelink"`
+	AuthError   string     `json:"authError,omitempty"`
+	AuthErrorAt *time.Time `json:"authErrorAt,omitempty"`
 }
 
 type GameFriendRequest struct {
@@ -168,14 +174,24 @@ type Login struct {
 }
 
 type GiftRequest struct {
-	AccountID    string `json:"account_id" binding:"required"`
-	SenderName   string `json:"sender_username" binding:"required"`
+	// AccountID is the account that sends the gift. Not needed with Auto.
+	AccountID string `json:"account_id"`
+	// Auto lets the server pick the sender among the caller's accounts that can
+	// gift the receiver right now (friends for 48 h, a free slot, enough pavos).
+	Auto bool `json:"auto"`
+	// PreferAccountID (Auto): try this account first, so the items of one
+	// order come from the same sender when possible.
+	PreferAccountID string `json:"prefer_account_id"`
+	// SenderName is informative only: the account's own name is used.
+	SenderName   string `json:"sender_username"`
 	ReceiverID   string `json:"receiver_id" binding:"required"`
 	ReceiverName string `json:"receiver_username" binding:"required"`
 	GiftId       string `json:"gift_id" binding:"required"`
 	GiftPrice    int    `json:"gift_price" binding:"required,gt=0"`
 	GiftName     string `json:"gift_name" binding:"required"`
-	Message      string `json:"message" binding:"required"`
+	// Message is the note the receiver sees; by default "¡Disfruta tu regalo
+	// de <account>!".
+	Message string `json:"message"`
 	// GiftImage only illustrates the history; a shop item without a picture can
 	// still be gifted.
 	GiftImage string `json:"gift_image"`

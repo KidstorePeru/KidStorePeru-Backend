@@ -63,25 +63,36 @@ func PlanGiftReconcile(epic []EpicGift, local []database.ReconcileTx, now time.T
 	used := make([]bool, len(local))
 	matched := make([]bool, len(recent))
 
-	// 1) same gift as a locally recorded (non-manual) one
+	// 1) same gift as a locally recorded (non-manual) one. The closest pairs are
+	// matched first: going gift by gift let an in-game gift take the record of
+	// a web gift sent a few minutes later, which then counted as a game gift
+	// at the wrong time.
+	type pair struct {
+		epic, local int
+		diff        time.Duration
+	}
+	var pairs []pair
 	for i, g := range recent {
-		best, bestDiff := -1, giftMatchWindow+1
 		for j, l := range local {
-			if used[j] || l.Manual {
+			if l.Manual {
 				continue
 			}
 			d := g.At.Sub(l.At)
 			if d < 0 {
 				d = -d
 			}
-			if d <= giftMatchWindow && d < bestDiff {
-				best, bestDiff = j, d
+			if d <= giftMatchWindow {
+				pairs = append(pairs, pair{i, j, d})
 			}
 		}
-		if best >= 0 {
-			used[best] = true
-			matched[i] = true
+	}
+	sort.SliceStable(pairs, func(a, b int) bool { return pairs[a].diff < pairs[b].diff })
+	for _, p := range pairs {
+		if matched[p.epic] || used[p.local] {
+			continue
 		}
+		matched[p.epic] = true
+		used[p.local] = true
 	}
 
 	// 2) adopt manual adjustments (oldest first) for gifts nobody recorded
